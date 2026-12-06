@@ -1,0 +1,127 @@
+name: SDK
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Lint and format
+        run: npm run lint
+
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+  build:
+    name: Build (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build ES modules and CommonJS
+        run: npm run build
+
+      - name: Load the package both ways
+        run: |
+          node -e 'const sdk = require("@okeanperps/sdk"); if (sdk.robinhood.id !== 4663) process.exit(1)'
+          node --input-type=module -e 'import { elysium } from "@okeanperps/sdk"; if (elysium.id !== 99901) process.exit(1)'
+
+      - name: Package contents
+        run: npm pack --dry-run
+
+  contracts:
+    name: Contracts match okean-perps, integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out okean-perps
+        uses: actions/checkout@v4
+        with:
+          repository: okeanperps/okean-perps
+          ref: main
+          path: okean-perps
+          submodules: recursive
+
+      - uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Build contracts
+        working-directory: okean-perps/contracts
+        run: forge build
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: ABIs and deployments match okean-perps
+        env:
+          OKEAN_PERPS_DIR: okean-perps
+        run: npm run sync:check
+
+      - name: Integration tests on a local chain
+        env:
+          OKEAN_PERPS_DIR: okean-perps
+        run: npm run test:int
