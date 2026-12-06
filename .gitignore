@@ -1,0 +1,21 @@
+# Environment and keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Dependencies and build output
+node_modules/
+out/
+cache/
+broadcast/
+dist/
+build/
+.next/
+coverage/
+
+# Logs and system files
+*.log
+.DS_Store
+Thumbs.db

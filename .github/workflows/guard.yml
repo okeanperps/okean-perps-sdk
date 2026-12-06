@@ -1,0 +1,61 @@
+name: Repository guard
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rule-scan:
+    name: Rule scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Load private term list
+        env:
+          RULE_TERMS: ${{ secrets.RULE_TERMS }}
+        run: |
+          if [ -z "$RULE_TERMS" ]; then
+            echo "The RULE_TERMS secret is not set." >&2
+            exit 1
+          fi
+          printf '%s\n' "$RULE_TERMS" > "$RUNNER_TEMP/rule-terms"
+
+      - name: Scan commits
+        env:
+          RULE_TERMS_FILE: ${{ runner.temp }}/rule-terms
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          chmod +x tools/rule-scan.sh
+          if [ "$EVENT" = "pull_request" ]; then
+            tools/rule-scan.sh range "$PR_BASE..$PR_HEAD"
+          elif [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            tools/rule-scan.sh range "$PUSH_AFTER"
+          else
+            tools/rule-scan.sh range "$PUSH_BEFORE..$PUSH_AFTER"
+          fi
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks detect --source . --redact --verbose
