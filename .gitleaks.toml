@@ -1,0 +1,10 @@
+# Secret scan settings: gitleaks' default rules, plus one exception.
+[extend]
+useDefault = true
+
+# A value that is exactly a 20-byte address is public: contract and token addresses in the
+# deployments files and docs. Only the matched secret is checked, so a longer hex value, such as
+# a 32-byte private key, is still reported.
+[allowlist]
+description = "20-byte addresses"
+regexes = ['''^0x[0-9a-fA-F]{40}$''']
