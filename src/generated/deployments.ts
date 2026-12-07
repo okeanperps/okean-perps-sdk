@@ -4,7 +4,7 @@
 export const deployments = {
   4663: {
     "chainId": 4663,
-    "deployBlock": 26564639,
+    "deployBlock": 130727653,
     "contracts": {
       "MarketFactory": "0x1a8149d35BffF444563951364D1DF6BE738BB1F0",
       "MarketDeployer": "0x306B000AF51AbF3F229b9669C9B691340b63ef2A"
