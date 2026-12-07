@@ -2,9 +2,15 @@ export {
   chainById,
   chains,
   elysium,
+  elysiumTestnet,
   isOkeanChainId,
+  isTestnetChainId,
   robinhood,
+  robinhoodTestnet,
+  testnets,
+  type MainnetChainId,
   type OkeanChainId,
+  type TestnetChainId,
 } from "./chains.js";
 export {
   deploymentFor,
@@ -12,14 +18,18 @@ export {
   erc20ErrorsAbi,
   factoryAbi,
   factoryAddress,
+  faucetTokenAbi,
   marketAbi,
   marketFactoryAbi,
   perpMarketAbi,
   poolTwapAdapterAbi,
+  testTokenLauncherAbi,
+  testToolsFor,
   uniswapV3FactoryAbi,
   uniswapV3PoolLaunchAbi,
   uniswapV3PoolTicksAbi,
   type Deployment,
+  type TestTools,
 } from "./contracts.js";
 export {
   describeError,
@@ -36,6 +46,7 @@ export * from "./math/poolDepth.js";
 export * from "./math/vault.js";
 export * from "./math/windDown.js";
 export * from "./read/account.js";
+export * from "./read/faucet.js";
 export * from "./read/launch.js";
 export * from "./read/markets.js";
 export * from "./read/vault.js";

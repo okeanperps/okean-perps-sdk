@@ -3,13 +3,15 @@
 TypeScript SDK for [Okean Perps](https://github.com/okeanperps/okean-perps), permissionless
 perpetual markets for tokens on Robinhood Chain and Elysium. Built on [viem](https://viem.sh).
 
-- Chain definitions for Robinhood Chain (4663) and Elysium (99901).
-- Contract addresses and ABIs for both chains, copied from the okean-perps repository.
+- Chain definitions for Robinhood Chain (4663) and Elysium (99901), the mainnets and the default,
+  and for their testnets: Elysium Testnet (99801) and Robinhood Chain Testnet (46630).
+- Contract addresses and ABIs for every chain, copied from the okean-perps repository.
 - Reads: markets, tiers, pools that can launch a market, positions, liquidation prices, funding
   and vault shares.
 - Transactions: open, close, margin, vault deposit and withdrawal, pool registration and market
   launch, each sent from a viem `WalletClient`.
 - Typed errors for every contract revert, and plain-language messages for them.
+- On the testnets: the tUSDC or tUSDG faucet and the test-token launcher's address.
 - The same order, vault and pool-depth maths as the Okean Perps app, so both give the same
   numbers.
 
@@ -228,6 +230,52 @@ await approveMarginToken(wallet, { token: token.address, spender: factory, amoun
 await launchMarket(wallet, { factory, pool, tier: "guarded", stake });
 ```
 
+## Testnets
+
+The testnets run the same contracts with test tokens, for trying Okean Perps without real funds.
+They are separate from the mainnets: `chains` lists only the mainnets, `testnets` the testnets,
+and each testnet chain has `testnet: true`.
+
+| Chain              | ID    | Gas  | Margin token |
+| ------------------ | ----- | ---- | ------------ |
+| `elysiumTestnet`   | 99801 | HYPE | tUSDC        |
+| `robinhoodTestnet` | 46630 | ETH  | tUSDG        |
+
+Every read and write above works on them unchanged. The margin token is a test dollar token with
+6 decimals and a faucet: any account can claim 25,000 of it once a day.
+
+```ts
+import { createPublicClient, createWalletClient, custom, http } from "viem";
+import {
+  claimFromFaucet,
+  elysiumTestnet,
+  factoryAddress,
+  readFaucet,
+  testToolsFor,
+} from "@okeanperps/sdk";
+
+const client = createPublicClient({ chain: elysiumTestnet, transport: http() });
+const factory = factoryAddress(elysiumTestnet.id); // reads and writes as on mainnet
+
+// A browser wallet on Elysium testnet.
+const [address] = await window.ethereum.request({ method: "eth_requestAccounts" });
+const wallet = createWalletClient({
+  account: address,
+  chain: elysiumTestnet,
+  transport: custom(window.ethereum),
+});
+
+const { marginToken } = testToolsFor(elysiumTestnet.id); // tUSDC here, tUSDG on Robinhood Chain
+const faucet = await readFaucet(client, marginToken.address, address);
+if (faucet.nextClaimAt === null) {
+  await claimFromFaucet(wallet); // the margin token of the testnet the wallet is on
+}
+```
+
+A claim inside the cooldown throws an `OkeanContractError` named `FaucetCooldown`, whose argument
+is when the next claim opens. `TestTokenLauncher` creates a test token with a pool to launch a
+market on; its ABI is `testTokenLauncherAbi`. `testToolsFor` throws on a mainnet.
+
 ## Errors
 
 ```ts
@@ -260,10 +308,11 @@ const { request } = await client.simulateContract({ ...call, account: address })
 
 ## Contracts and addresses
 
-`deployments`, `deploymentFor(chainId)` and `factoryAddress(chainId)` hold each chain's addresses.
-The ABIs are exported as `marketFactoryAbi`, `perpMarketAbi`, `poolTwapAdapterAbi` and the
-Uniswap v3 interfaces the factory reads; `marketAbi` and `factoryAbi` add the margin token's
-errors.
+`deployments`, `deploymentFor(chainId)` and `factoryAddress(chainId)` hold each chain's addresses;
+a testnet's deployment also has `testTools`, which `testToolsFor(chainId)` returns. The ABIs are
+exported as `marketFactoryAbi`, `perpMarketAbi`, `poolTwapAdapterAbi` and the Uniswap v3
+interfaces the factory reads; `marketAbi` and `factoryAbi` add the margin token's errors. On the
+testnets, `faucetTokenAbi` is the test dollar token's and `testTokenLauncherAbi` the launcher's.
 
 The okean-perps repository is the only source of these. `scripts/sync-contracts.mjs` copies them
 into `src/generated/`, and CI fails when the copies differ from that repository's `main`:

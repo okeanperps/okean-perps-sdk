@@ -18,8 +18,19 @@ import { getAddress, isAddress } from "viem";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const generated = join(root, "src", "generated");
 
-/** The chains this SDK serves, by chain id. */
-const CHAIN_IDS = [4663, 99901];
+/** The mainnets this SDK serves, by chain id. */
+const MAINNET_IDS = [4663, 99901];
+
+/**
+ * The testnets this SDK serves: each one's test dollar token (its margin token, with a faucet) as
+ * its deployments file names it, and the token's symbol.
+ */
+const TESTNETS = [
+  { chainId: 99801, token: "TestUSDC", symbol: "tUSDC" },
+  { chainId: 46630, token: "TestUSDG", symbol: "tUSDG" },
+];
+
+const CHAIN_IDS = [...MAINNET_IDS, ...TESTNETS.map((t) => t.chainId)];
 
 /** Each exported ABI: its name here, the Foundry artifact, and which items to keep. */
 const ABIS = [
@@ -36,6 +47,10 @@ const ABIS = [
     artifact: "TestUSDC",
     keep: (item) => item.type === "error" && item.name.startsWith("ERC20"),
   },
+  // Testnets only: the test dollar token with its faucet (tUSDG is the same contract under
+  // another name), and the test-token launcher.
+  { name: "faucetTokenAbi", artifact: "TestUSDC" },
+  { name: "testTokenLauncherAbi", artifact: "TestTokenLauncher" },
 ];
 
 const HEADER =
@@ -77,6 +92,19 @@ function deployment(sourceDir, chainId) {
     fail(`deployments/${chainId}.json has no deploy block`);
   }
   const where = `deployments/${chainId}.json`;
+  const testnet = TESTNETS.find((t) => t.chainId === chainId);
+  const testTools = testnet && {
+    testTools: {
+      marginToken: {
+        symbol: testnet.symbol,
+        address: address(file.contracts?.[testnet.token], `${where} contracts.${testnet.token}`),
+      },
+      TestTokenLauncher: address(
+        file.contracts?.TestTokenLauncher,
+        `${where} contracts.TestTokenLauncher`,
+      ),
+    },
+  };
   return {
     chainId,
     deployBlock: file.deployBlock,
@@ -90,6 +118,7 @@ function deployment(sourceDir, chainId) {
         `${where} external.UniswapV3Factory`,
       ),
     },
+    ...testTools,
   };
 }
 

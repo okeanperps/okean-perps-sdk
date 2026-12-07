@@ -63,6 +63,12 @@ describe("typed contract errors", () => {
     ).toBe("ERC20InsufficientAllowance");
   });
 
+  it("lists each error once, the testnet faucet's included", () => {
+    const names = okeanErrorsAbi.map((item) => item.name);
+    expect(new Set(names).size).toBe(names.length);
+    expect(names).toEqual(expect.arrayContaining(["FaucetCooldown", "ERC20InsufficientBalance"]));
+  });
+
   it("decodes revert data viem kept raw", () => {
     const data = encodeErrorResult({ abi: okeanErrorsAbi, errorName: "WindingDown" });
     const raw = new BaseError("call failed", { cause: new RawContractError({ data }) });
@@ -93,6 +99,9 @@ describe("describeError", () => {
   it("shows times in UTC", () => {
     expect(describeError(reverted("PoolTooYoung", [1_800_000_000n]), usdc)).toBe(
       "This tier opens for this pool at 2027-01-15 08:00 UTC.",
+    );
+    expect(describeError(reverted("FaucetCooldown", [1_800_000_000n]), usdc)).toBe(
+      "This account can claim from the faucet again at 2027-01-15 08:00 UTC.",
     );
   });
 

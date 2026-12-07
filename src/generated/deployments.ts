@@ -24,4 +24,40 @@ export const deployments = {
       "UniswapV3Factory": "0x1707327F626496A7b5b3872e7E4d2879Df7d7a9f"
     }
   },
+  99801: {
+    "chainId": 99801,
+    "deployBlock": 34769282,
+    "contracts": {
+      "MarketFactory": "0xB9CEd4096Ff7a6703A49CF5e6Df1CF7dCb40D443",
+      "MarketDeployer": "0xCb223d87109A9C91Ec148604071C1A6E67770690"
+    },
+    "external": {
+      "UniswapV3Factory": "0x99b44c12bDB596043c92d656022c36536D9bF085"
+    },
+    "testTools": {
+      "marginToken": {
+        "symbol": "tUSDC",
+        "address": "0x30a07e65cebCF7aFCc9aFEB0Bdb20d89682aD7D7"
+      },
+      "TestTokenLauncher": "0x265533EcEC98c65a9eCE920F3Eb8297B0a2d321C"
+    }
+  },
+  46630: {
+    "chainId": 46630,
+    "deployBlock": 162229704,
+    "contracts": {
+      "MarketFactory": "0xB9CEd4096Ff7a6703A49CF5e6Df1CF7dCb40D443",
+      "MarketDeployer": "0xCb223d87109A9C91Ec148604071C1A6E67770690"
+    },
+    "external": {
+      "UniswapV3Factory": "0x99b44c12bDB596043c92d656022c36536D9bF085"
+    },
+    "testTools": {
+      "marginToken": {
+        "symbol": "tUSDG",
+        "address": "0x30a07e65cebCF7aFCc9aFEB0Bdb20d89682aD7D7"
+      },
+      "TestTokenLauncher": "0x265533EcEC98c65a9eCE920F3Eb8297B0a2d321C"
+    }
+  },
 } as const;

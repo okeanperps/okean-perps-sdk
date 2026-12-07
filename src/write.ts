@@ -7,9 +7,11 @@
  * Amounts (margin, stakes, vault deposits) are in the margin token's own units, with the decimals
  * readMarginToken reads from the factory; sizes are whole tokens with 18 decimals and prices are
  * margin token per whole token with 18 decimals.
+ *
+ * On a testnet, claimFromFaucet claims the test dollar token that is its margin token.
  */
 import { erc20Abi, type Address, type Hash, type WalletClient } from "viem";
-import { factoryAbi, marketAbi } from "./contracts.js";
+import { factoryAbi, faucetTokenAbi, marketAbi, testToolsFor } from "./contracts.js";
 import { toOkeanError } from "./errors.js";
 import { TIER_INDEX, type Tier } from "./types.js";
 
@@ -150,6 +152,19 @@ export function buildLaunchMarket(p: {
   } as const;
 }
 
+/**
+ * Claims the faucet amount of test dollar token `token` for the sender, at most once per
+ * cooldown. Testnets only.
+ */
+export function buildFaucetClaim(p: { token: Address }) {
+  return {
+    address: p.token,
+    abi: faucetTokenAbi,
+    functionName: "claim",
+    args: [],
+  } as const;
+}
+
 type Call = { address: Address; abi: readonly unknown[]; functionName: string; args?: unknown };
 
 /** Sends `call` from `wallet`'s account on `wallet`'s chain. */
@@ -218,4 +233,22 @@ export function registerPool(wallet: WalletClient, p: Parameters<typeof buildReg
 
 export function launchMarket(wallet: WalletClient, p: Parameters<typeof buildLaunchMarket>[0]) {
   return send(wallet, buildLaunchMarket(p));
+}
+
+/**
+ * Claims from the faucet of `token`, by default the margin token of the testnet `wallet` is on.
+ * A claim inside the cooldown throws an OkeanContractError named FaucetCooldown, whose argument is
+ * when the next claim is allowed.
+ */
+export async function claimFromFaucet(
+  wallet: WalletClient,
+  p: { token?: Address } = {},
+): Promise<Hash> {
+  const token = p.token ?? faucetTokenOf(wallet);
+  return send(wallet, buildFaucetClaim({ token }));
+}
+
+function faucetTokenOf(wallet: WalletClient): Address {
+  if (!wallet.chain) throw new Error("The wallet client has no chain: give the token to claim.");
+  return testToolsFor(wallet.chain.id).marginToken.address;
 }

@@ -1,6 +1,7 @@
 /**
- * Typed errors for contract reverts. Every revert the markets, the factory, the price adapters and
- * the margin token can raise is decoded by name from their ABIs, with its arguments typed.
+ * Typed errors for contract reverts. Every revert the markets, the factory, the price adapters,
+ * the margin token and a testnet's faucet can raise is decoded by name from their ABIs, with its
+ * arguments typed.
  */
 import {
   BaseError,
@@ -13,6 +14,7 @@ import {
 } from "viem";
 import {
   erc20ErrorsAbi,
+  faucetTokenAbi,
   marketFactoryAbi,
   perpMarketAbi,
   poolTwapAdapterAbi,
@@ -25,12 +27,15 @@ const everything = [
   ...marketFactoryAbi,
   ...poolTwapAdapterAbi,
   ...erc20ErrorsAbi,
+  ...faucetTokenAbi,
 ];
 type ErrorItem = Extract<(typeof everything)[number], { type: "error" }>;
 
-/** Every error the contracts can revert with. */
+/** Every error the contracts can revert with, each once. */
 export const okeanErrorsAbi: readonly ErrorItem[] = everything.filter(
-  (item): item is ErrorItem => item.type === "error",
+  (item, i): item is ErrorItem =>
+    item.type === "error" &&
+    everything.findIndex((other) => other.type === "error" && other.name === item.name) === i,
 );
 
 export type OkeanErrorName = ContractErrorName<typeof okeanErrorsAbi>;
@@ -175,6 +180,7 @@ const MESSAGES: Partial<Record<OkeanErrorName, (args: Args, m: Token) => string>
   AccountHealthy: () => "This account is above maintenance and cannot be liquidated.",
   ERC20InsufficientBalance: (_a, m) => `Your ${m.symbol} balance is too low for this.`,
   ERC20InsufficientAllowance: (_a, m) => `Allow the contract to use your ${m.symbol} first.`,
+  FaucetCooldown: (a) => `This account can claim from the faucet again at ${formatUtc(big(a, 0))}.`,
 };
 
 /**

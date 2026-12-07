@@ -1,10 +1,12 @@
 import type { Address } from "viem";
-import { isOkeanChainId, type OkeanChainId } from "./chains.js";
+import { isOkeanChainId, isTestnetChainId, type OkeanChainId } from "./chains.js";
 import {
   erc20ErrorsAbi,
+  faucetTokenAbi,
   marketFactoryAbi,
   perpMarketAbi,
   poolTwapAdapterAbi,
+  testTokenLauncherAbi,
   uniswapV3FactoryAbi,
   uniswapV3PoolLaunchAbi,
   uniswapV3PoolTicksAbi,
@@ -13,9 +15,11 @@ import { deployments } from "./generated/deployments.js";
 
 export {
   erc20ErrorsAbi,
+  faucetTokenAbi,
   marketFactoryAbi,
   perpMarketAbi,
   poolTwapAdapterAbi,
+  testTokenLauncherAbi,
   uniswapV3FactoryAbi,
   uniswapV3PoolLaunchAbi,
   uniswapV3PoolTicksAbi,
@@ -31,6 +35,19 @@ export interface Deployment {
   contracts: { MarketFactory: Address; MarketDeployer: Address };
   /** The Uniswap v3 factory whose pools markets are priced from. */
   external: { UniswapV3Factory: Address };
+  /** Testnets only: the test tokens and the launcher for trying Okean Perps. */
+  testTools?: TestTools;
+}
+
+/** A testnet's test tools. */
+export interface TestTools {
+  /**
+   * The test dollar token the factory takes as margin (tUSDC or tUSDG, 6 decimals). Anyone can
+   * claim a fixed amount of it from its faucet once a day.
+   */
+  marginToken: { symbol: string; address: Address };
+  /** Creates a test token with a pool to launch a market on. */
+  TestTokenLauncher: Address;
 }
 
 /** The deployment on `chainId`; throws for a chain Okean Perps does not run on. */
@@ -42,6 +59,14 @@ export function deploymentFor(chainId: number): Deployment {
 /** The market factory on `chainId`: every market, tier and pool registration is read from it. */
 export function factoryAddress(chainId: number): Address {
   return deploymentFor(chainId).contracts.MarketFactory;
+}
+
+/** The test tools on testnet `chainId`; throws for a mainnet or a chain Okean Perps does not run on. */
+export function testToolsFor(chainId: number): TestTools {
+  const tools = isTestnetChainId(chainId) ? deployments[chainId].testTools : undefined;
+  if (!tools)
+    throw new Error(`Chain ${chainId} is not an Okean Perps testnet: it has no test tools.`);
+  return tools;
 }
 
 /** The market's functions with the margin token's errors, so a failed transfer inside decodes. */

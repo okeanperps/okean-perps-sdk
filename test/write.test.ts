@@ -6,18 +6,20 @@ import {
   keccak256,
   maxUint256,
   parseTransaction,
+  type Chain,
   type Hex,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
-import { robinhood } from "../src/chains.js";
-import { factoryAbi, marketAbi } from "../src/contracts.js";
+import { elysiumTestnet, robinhood, robinhoodTestnet } from "../src/chains.js";
+import { factoryAbi, faucetTokenAbi, marketAbi, testToolsFor } from "../src/contracts.js";
 import { isOkeanError, okeanErrorsAbi } from "../src/errors.js";
 import {
   buildApprove,
   buildClosePosition,
   buildDepositLiquidity,
   buildDepositMargin,
+  buildFaucetClaim,
   buildLaunchMarket,
   buildOpenPosition,
   buildRegisterPool,
@@ -25,6 +27,7 @@ import {
   buildTrade,
   buildWithdrawLiquidity,
   buildWithdrawMargin,
+  claimFromFaucet,
   depositMargin,
   launchMarket,
   openPosition,
@@ -95,13 +98,13 @@ describe("transaction builders", () => {
   });
 });
 
-/** A wallet on Robinhood Chain whose node answers from `revert` when set, and records what it is sent. */
-function fakeWallet(revert?: Hex) {
+/** A wallet on `chain` whose node answers from `revert` when set, and records what it is sent. */
+function fakeWallet(revert?: Hex, chain: Chain = robinhood) {
   const sent: Hex[] = [];
   const request = async ({ method, params }: { method: string; params?: unknown[] }) => {
     switch (method) {
       case "eth_chainId":
-        return `0x${robinhood.id.toString(16)}`;
+        return `0x${chain.id.toString(16)}`;
       case "eth_getTransactionCount":
         return "0x0";
       case "eth_getBlockByNumber":
@@ -123,7 +126,7 @@ function fakeWallet(revert?: Hex) {
   };
   const wallet = createWalletClient({
     account: privateKeyToAccount(generatePrivateKey()),
-    chain: robinhood,
+    chain,
     transport: custom({ request }),
   });
   return { wallet, sent };
@@ -191,5 +194,56 @@ describe("write helpers", () => {
     await expect(depositMargin(wallet, { market: randomAddress(), amount: USDC })).rejects.toThrow(
       "no account",
     );
+  });
+});
+
+describe("the testnet faucet", () => {
+  it("builds the claim, which takes no arguments", () => {
+    const token = randomAddress();
+    expect(buildFaucetClaim({ token })).toMatchObject({
+      address: token,
+      functionName: "claim",
+      args: [],
+    });
+  });
+
+  it("claims the margin token of the testnet the wallet is on", async () => {
+    for (const chain of [elysiumTestnet, robinhoodTestnet]) {
+      const { wallet, sent } = fakeWallet(undefined, chain);
+      await claimFromFaucet(wallet);
+      const tx = parseTransaction(sent[0]!);
+      expect(tx.chainId).toBe(chain.id);
+      expect(tx.to?.toLowerCase()).toBe(testToolsFor(chain.id).marginToken.address.toLowerCase());
+      expect(decodeFunctionData({ abi: faucetTokenAbi, data: tx.data! }).functionName).toBe(
+        "claim",
+      );
+    }
+  });
+
+  it("claims a token given outright", async () => {
+    const { wallet, sent } = fakeWallet(undefined, elysiumTestnet);
+    const token = randomAddress();
+    await claimFromFaucet(wallet, { token });
+    expect(parseTransaction(sent[0]!).to?.toLowerCase()).toBe(token.toLowerCase());
+  });
+
+  it("has no faucet to claim on a mainnet, and sends nothing", async () => {
+    const { wallet, sent } = fakeWallet();
+    await expect(claimFromFaucet(wallet)).rejects.toThrow("not an Okean Perps testnet");
+    expect(sent).toHaveLength(0);
+  });
+
+  it("throws the cooldown as a typed error with the next claim's time", async () => {
+    const availableAt = 1_800_000_000n;
+    const data = encodeErrorResult({
+      abi: okeanErrorsAbi,
+      errorName: "FaucetCooldown",
+      args: [availableAt],
+    });
+    const { wallet, sent } = fakeWallet(data, robinhoodTestnet);
+    const error = await claimFromFaucet(wallet).catch((e: unknown) => e);
+    expect(isOkeanError(error, "FaucetCooldown")).toBe(true);
+    if (isOkeanError(error, "FaucetCooldown")) expect(error.args[0]).toBe(availableAt);
+    expect(sent).toHaveLength(0);
   });
 });
