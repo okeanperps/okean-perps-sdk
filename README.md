@@ -317,8 +317,8 @@ const keys = quantumKeysFor(master, wallet.chain.id, 0);
 const tree = await loadQuantumTree(keys, { cache, onProgress: (done) => showProgress(done) });
 
 // One account per tree: the factory's address for it. If someone created it first with another
-// everyday key or cap, `differences` says so; both can be changed through execute().
-const { account, differences } = await createQuantumAccount(wallet, client, {
+// everyday key or cap, this throws a QuantumAccountDifferencesError (see below).
+const { account } = await createQuantumAccount(wallet, client, {
   factory,
   everydayKey,
   tree,
@@ -353,21 +353,39 @@ await everyday(everydayWallet, { account, target: market, data: depositMarginCal
 ```
 
 A one-time key that signs two different messages can be forged, so `executeQuantum` and
-`rotateQuantumAccount` take a required pending store. They read the account's `nextLeaf`, root and
-public seed at one block, then look for a message at that leaf: the same call is sent again
-exactly as stored, and a different call is refused with a `PendingMessageError`. A new message is
-signed only if it can land: its gas within the bounds above, and `execute` simulated with the new
-signature must succeed, or fail only with `NotEnoughGas` (more gas sent with the transaction
-fixes that). Anything else is refused with a `QuantumSimulationError`, and the key stays unused.
-The message and its signature are then stored, insert-if-absent, before it is sent. A stored
-message passed these checks, so while its leaf is live it can land, and there is never a reason
-to sign another.
+`rotateQuantumAccount` take a required pending store, and no signature leaves the process before
+it is stored. They read the account's `nextLeaf`, root and public seed at one block, then:
 
-Pending stores write with `add`, which fails with a `StoreKeyExistsError` instead of replacing a
-stored message; if another writer stored one first, that message is sent, or a different call is
-refused. `indexedDbPendingStore` keeps messages across visits (IndexedDB `add`) and
-`memoryPendingStore` keeps them in one process; any store with `get`, `add` and `delete` works.
-Processes that share an account must share one pending store.
+1. Reserve the leaf for the call (target, value, gas and data) with `add`, insert-if-absent,
+   under a new random `owner` id. If the leaf already holds a signed message for the same call,
+   it is sent again exactly as stored; another writer's reservation for the same call that was
+   never signed is finished (the signature is the same); a different call is refused with a
+   `PendingMessageError`.
+2. Run every check before anything is signed, at the same block: the gas within the bounds above
+   and, at the last leaf, the rotate rules below, including the account's `hadRoot` and
+   `hadPubSeed`. Unless `simulate: false` is given, the inner call is also run alone with
+   `eth_call` from the account (its target, value, data and gas), never `execute` with a
+   signature; if it would fail, a `QuantumSimulationError` is thrown. A failed check drops the
+   reservation only if it is this writer's own and still unsigned; another writer's reservation
+   is left for it to finish. No signature exists, and the key stays unused.
+3. Sign, then write the signed message with `replace`, only if the leaf still holds exactly the
+   reservation it was signed for, and send it. If anything else is there now, the signature is
+   discarded and a `QuantumReservationLostError` is thrown without sending; its `current` is what
+   the leaf holds, and a signed message there is sent with `resendPending`.
+
+A stored message passed these checks, so while its leaf is live it can land, and there is never a
+reason to sign another. `resendPending` sends a stored message again; a leaf that is reserved but
+was never signed is finished by calling `executeQuantum` with the same call.
+
+Pending stores reserve with `add`, which fails with a `StoreKeyExistsError` instead of replacing
+what a leaf holds. Every later write is `replace(key, expected, value)`, a compare-and-set: it
+writes `value` (or removes the entry when `value` is undefined) only if the key still holds an
+entry equal to `expected` field by field (`sameEntry`), and resolves whether it did. So the one
+signature per leaf rests on the store, not on the locks. `indexedDbPendingStore` keeps messages
+across visits, with `add` and with `replace` in one IndexedDB `readwrite` transaction, and
+`memoryPendingStore` keeps them in one process. A custom store needs `get`, `add`, `replace` and
+`delete`, and must make `add` and `replace` atomic: no other write between the read and the
+write. Processes that share an account must share one pending store.
 
 `executeQuantum`, `rotateQuantumAccount` and `resendPending` each hold the account's lock from
 reading it through signing and storing to sending: always an in-process lock per chain and
@@ -377,12 +395,23 @@ turns too. The locks and the pending store cover one device: sign from one brows
 time.
 
 The last leaf, 1023, signs only a plain `rotate()` (the account itself, no value, nothing but the
-call) with at least `ROTATE_GAS` (100,000) to a new, non-zero root and a new public seed, as the
-account checks it. `rotateQuantumAccount` moves the account to the tree the master secret derives
-for the next rotation, and refuses any other, a zero root or the current one. Rotate well before
-the last key. An account keeps the address of its first tree, so adopting a rotated account reads
+call) with at least `ROTATE_GAS` (100,000) to a non-zero root and a public seed the account has
+never had, as the account checks it; `signQuantumCall` needs the account's `hadRoot` and
+`hadPubSeed` for them (`readRotateHistory`) to sign it. `rotateQuantumAccount` moves the account
+to the tree the master secret derives for the next rotation, and refuses any other, a zero root,
+or a root or public seed the account has had. Rotate well before the last key. An account keeps the address of its first tree, so adopting a rotated account reads
 that tree's root from the factory's `AccountCreated` log; give `fromBlock` (the factory's deploy
-block) where the RPC limits how far back logs are searched. Roots and public seeds are compared and stored in lowercase.
+block) where the RPC limits how far back logs are searched. Roots and public seeds are compared
+and stored in lowercase.
+
+Anyone can create the account of a tree once its root and public seed are public, with an everyday
+key and daily cap of their choosing. `createQuantumAccount` compares the account's everyday key and
+daily cap with those asked for and throws a `QuantumAccountDifferencesError` (its `created` holds
+the account and the `differences`) on any difference, unless it is called with
+`acceptDifferences: true`. On such an account, sign `setEverydayKeyCall(account, key)` and
+`setDailyCapCall(account, cap)` with `executeQuantum` before any `allowMarket`, so a stranger's
+everyday key never reaches a market. Do not show an account's predicted address as a deposit
+address before the account exists.
 
 Building a tree takes about 17 to 20 seconds in Node on a current laptop processor; the time is
 all keccak256. `loadQuantumTree` builds it once per tree, in slices that give the page's thread

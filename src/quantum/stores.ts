@@ -13,12 +13,38 @@ export interface QuantumStore<T> {
 
 /**
  * A store that writes insert-if-absent: add() fails with a StoreKeyExistsError when the key is
- * already there, so a second writer cannot replace the first one's value.
+ * already there, so a second writer cannot replace the first one's value; and compare-and-set:
+ * replace() changes a value only while it is still the one expected.
  */
 export interface QuantumAddStore<T> {
   get(key: string): Promise<T | undefined>;
   add(key: string, value: T): Promise<void>;
+  /**
+   * Atomically: if the key holds a value equal to `expected` (sameEntry: field by field), writes
+   * `value` in its place, or removes it when `value` is undefined, and resolves true; otherwise
+   * changes nothing and resolves false. No other write may come between the read and the write.
+   */
+  replace(key: string, expected: T, value: T | undefined): Promise<boolean>;
   delete(key: string): Promise<void>;
+}
+
+/**
+ * Whether two stored entries are equal field by field: the same fields, each the same primitive
+ * (strings, numbers, bigints, booleans). Fields that are undefined count as absent.
+ */
+export function sameEntry(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  const fields = (o: object) =>
+    Object.entries(o)
+      .filter(([, v]) => v !== undefined)
+      .sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0));
+  const left = fields(a);
+  const right = fields(b);
+  return (
+    left.length === right.length &&
+    left.every(([k, v], i) => right[i]?.[0] === k && Object.is(right[i]?.[1], v))
+  );
 }
 
 /** Thrown by add() when the key already holds a value. */
@@ -37,6 +63,14 @@ export function memoryStore<T>(): QuantumStore<T> & QuantumAddStore<T> {
       if (entries.has(key)) return Promise.reject(new StoreKeyExistsError(key));
       entries.set(key, structuredClone(value));
       return Promise.resolve();
+    },
+    replace: (key, expected, value) => {
+      if (!entries.has(key) || !sameEntry(entries.get(key), expected)) {
+        return Promise.resolve(false);
+      }
+      if (value === undefined) entries.delete(key);
+      else entries.set(key, structuredClone(value));
+      return Promise.resolve(true);
     },
     get: (key) => {
       const value = entries.get(key);
@@ -114,6 +148,28 @@ export function indexedDbStore<T>(
         }
         throw error;
       }
+    },
+    async replace(key, expected, value) {
+      const db = await database();
+      // One readwrite transaction: IndexedDB runs no other write on the store between its read
+      // and its write.
+      return new Promise<boolean>((resolve, reject) => {
+        const transaction = db.transaction(STORE, "readwrite");
+        const store = transaction.objectStore(STORE);
+        const read = store.get(key);
+        let replaced = false;
+        read.onsuccess = () => {
+          if (read.result === undefined || !sameEntry(read.result, expected)) return;
+          if (value === undefined) store.delete(key);
+          else store.put(value, key);
+          replaced = true;
+        };
+        const failed = () =>
+          reject(read.error ?? transaction.error ?? new Error("IndexedDB refused the request."));
+        transaction.oncomplete = () => resolve(replaced);
+        transaction.onerror = failed;
+        transaction.onabort = failed;
+      });
     },
     async delete(key) {
       await run("readwrite", (store) => store.delete(key));

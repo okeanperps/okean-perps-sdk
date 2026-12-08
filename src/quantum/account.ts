@@ -4,17 +4,19 @@
  * create and adopt an account, read its next one-time key, and sign and send execute(), rotate()
  * and everyday() calls.
  *
- * A one-time key that signs two messages can be forged. So signed messages go through a pending
- * store: a message is stored before it is sent, and while its leaf is the account's nextLeaf the
- * helpers only ever send that same message again.
+ * A one-time key that signs two messages can be forged. So every message goes through a pending
+ * store: its call is reserved for the leaf before it is checked and signed, the signed message is
+ * stored before it is sent, and while its leaf is the account's nextLeaf the helpers only ever
+ * sign or send that same call again.
  *
  * For now quantum accounts run on the testnets only. The account protects the funds held in it;
  * the chains themselves still use ordinary elliptic-curve keys.
  */
 import {
   BaseError,
-  ContractFunctionRevertedError,
+  bytesToHex,
   decodeAbiParameters,
+  decodeErrorResult,
   encodeAbiParameters,
   encodeFunctionData,
   keccak256,
@@ -114,6 +116,41 @@ export const quantumAccountAbi = [
     stateMutability: "view",
     inputs: [],
     outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "setEverydayKey",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "newEverydayKey", type: "address" }],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "setDailyCap",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "newDailyCap", type: "uint256" }],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "allowMarket",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "market", type: "address" }],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "hadRoot",
+    stateMutability: "view",
+    inputs: [{ name: "root", type: "bytes32" }],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "hadPubSeed",
+    stateMutability: "view",
+    inputs: [{ name: "pubSeed", type: "bytes32" }],
+    outputs: [{ name: "", type: "bool" }],
   },
   {
     type: "function",
@@ -307,21 +344,80 @@ function rotateArgs(data: Hex): { newPubSeed: Hex; newRoot: Hex } {
   return { newPubSeed: lower(newPubSeed), newRoot: lower(newRoot) };
 }
 
+/** Whether the account has ever had a rotate's new root and new public seed. */
+export interface QuantumRotateHistory {
+  /** The account's hadRoot(newRoot). */
+  hadRoot: boolean;
+  /** The account's hadPubSeed(newPubSeed). */
+  hadPubSeed: boolean;
+}
+
+/**
+ * hadRoot and hadPubSeed of the new tree a rotate() call carries, read at `blockNumber`: a
+ * rotate to a tree the account has had is refused by the account.
+ */
+export async function readRotateHistory(
+  client: PublicClient,
+  account: Address,
+  data: Hex,
+  blockNumber: bigint,
+): Promise<QuantumRotateHistory> {
+  const { newPubSeed, newRoot } = rotateArgs(data);
+  const read = { address: account, abi: quantumAccountAbi, blockNumber } as const;
+  const [hadRoot, hadPubSeed] = await Promise.all([
+    client.readContract({ ...read, functionName: "hadRoot", args: [newRoot] }),
+    client.readContract({ ...read, functionName: "hadPubSeed", args: [newPubSeed] }),
+  ]);
+  return { hadRoot, hadPubSeed };
+}
+
 /**
  * Signs `call` from `account` with one-time key `leaf` of `tree`, which must be the account's
- * nextLeaf and root. Refuses what could never land, since a stored message is the only one its
- * leaf may sign: gas of zero or above maxSignableGas(limits), and at the last leaf anything but a
- * plain rotate() with at least ROTATE_GAS to a new, non-zero root and a new public seed. The
- * signature is checked against the root before it is returned.
+ * nextLeaf and root. Refuses what could never land, since the leaf may sign no other message:
+ * gas of zero or above maxSignableGas(limits), and at the last leaf anything but a plain rotate()
+ * with at least ROTATE_GAS to a non-zero root and public seed the account has never had, which
+ * needs `rotateHistory` (see readRotateHistory). The signature is checked against the root before
+ * it is returned.
+ *
+ * It signs whatever passes these checks: executeQuantum and rotateQuantumAccount reserve the
+ * leaf in a pending store first, and are the way to sign for an account in use.
  */
-export function signQuantumCall(p: {
+export function signQuantumCall(p: SignableCall): {
+  digest: Hex;
+  signature: QuantumSignature;
+  pqSig: Hex;
+} {
+  checkSignable(p);
+  const root = lower(p.tree.root);
+  const digest = quantumDigest({ ...p, root });
+  const signature = oqa1Sign(p.tree, p.leaf, digest);
+  if (!oqa1Verify(p.tree.keys.pubSeed, root, digest, signature)) {
+    throw new Error(
+      "This tree does not match its keys: forget the stored tree and build it again.",
+    );
+  }
+  return { digest, signature, pqSig: encodePqSig(signature) };
+}
+
+/** What signQuantumCall signs, and what it checks first. */
+export interface SignableCall {
   tree: QuantumTree;
   chainId: number | bigint;
   account: Address;
   leaf: number;
   call: QuantumCall;
   limits: QuantumSigningLimits;
-}): { digest: Hex; signature: QuantumSignature; pqSig: Hex } {
+  /** Required at the last leaf; refused for any rotate() when either is true. */
+  rotateHistory?: QuantumRotateHistory | undefined;
+}
+
+/**
+ * Every check signQuantumCall makes before it signs, without signing: throws if `p` could never
+ * land.
+ */
+export function checkSignable(
+  p: Omit<SignableCall, "tree"> & { tree: Pick<QuantumTree, "root" | "keys"> },
+): void {
   if (p.call.gas <= 0n) throw new RangeError("The inner call's gas must be above zero.");
   const most = maxSignableGas(p.limits);
   if (p.call.gas > most) {
@@ -344,18 +440,23 @@ export function signQuantumCall(p: {
     if (newRoot === ZERO_ROOT || newRoot === root || newPubSeed === lower(p.tree.keys.pubSeed)) {
       throw new Error("The last key's rotate() must move to a new, non-zero root and public seed.");
     }
+    if (!p.rotateHistory) {
+      throw new Error(
+        "The last key's rotate() needs the account's hadRoot and hadPubSeed for the new tree.",
+      );
+    }
   }
-  const digest = quantumDigest({ ...p, root });
-  const signature = oqa1Sign(p.tree, p.leaf, digest);
-  if (!oqa1Verify(p.tree.keys.pubSeed, root, digest, signature)) {
-    throw new Error(
-      "This tree does not match its keys: forget the stored tree and build it again.",
-    );
+  if (p.rotateHistory && isRotateCall(p.account, p.call)) {
+    if (p.rotateHistory.hadRoot || p.rotateHistory.hadPubSeed) {
+      throw new Error("This account has had that tree before: a rotate() must move to a new one.");
+    }
   }
-  return { digest, signature, pqSig: encodePqSig(signature) };
 }
 
-/** A signed execute() kept until it lands. Hex values are lowercase. */
+/**
+ * The call reserved for one leaf, and once signed the execute() kept until it lands. A
+ * reservation has no digest or pqSig: no signature for it exists yet. Hex values are lowercase.
+ */
 export interface PendingQuantumMessage {
   chainId: number;
   account: Address;
@@ -365,14 +466,27 @@ export interface PendingQuantumMessage {
   value: bigint;
   gas: bigint;
   data: Hex;
-  digest: Hex;
-  pqSig: Hex;
+  /** A random id of the writer that reserved the leaf. Only that writer drops the reservation. */
+  owner?: string;
+  digest?: Hex;
+  pqSig?: Hex;
+}
+
+/** A pending message that has been signed. */
+export type SignedQuantumMessage = PendingQuantumMessage & { digest: Hex; pqSig: Hex };
+
+/** Whether a pending message has been signed, or is only a reservation. */
+export function isSignedMessage(message: PendingQuantumMessage): message is SignedQuantumMessage {
+  return message.pqSig !== undefined && message.digest !== undefined;
 }
 
 /**
- * Where signed messages wait until they land, by pendingKey. Writes are insert-if-absent: add()
- * fails with a StoreKeyExistsError rather than replace a stored message. Processes that share an
- * account must share one pending store.
+ * Where each leaf's call is reserved, and its signed message kept until it lands, by pendingKey.
+ * A leaf is reserved with add(), insert-if-absent, which fails with a StoreKeyExistsError when the
+ * leaf already holds a call. Everything after that goes through replace(), compare-and-set: the
+ * signature is written only into the very reservation it was signed for, and a reservation is
+ * dropped only by its owner while it is still unsigned. A custom store must make replace()
+ * atomic. Processes that share an account must share one pending store.
  */
 export type QuantumPendingStore = QuantumAddStore<PendingQuantumMessage>;
 
@@ -389,46 +503,79 @@ export function memoryPendingStore(): QuantumPendingStore {
 function isPendingMessage(value: unknown): value is PendingQuantumMessage {
   if (typeof value !== "object" || value === null) return false;
   const m = value as Record<string, unknown>;
+  if (m.owner !== undefined && typeof m.owner !== "string") return false;
+  const signed = typeof m.digest === "string" && typeof m.pqSig === "string";
+  const reserved = m.digest === undefined && m.pqSig === undefined;
   return (
     typeof m.chainId === "number" &&
     typeof m.leaf === "number" &&
     typeof m.value === "bigint" &&
     typeof m.gas === "bigint" &&
-    ["account", "root", "target", "data", "digest", "pqSig"].every(
-      (field) => typeof m[field] === "string",
-    )
+    ["account", "root", "target", "data"].every((field) => typeof m[field] === "string") &&
+    (signed || reserved)
   );
 }
 
-/** A pending store in the browser's IndexedDB, kept across visits, written with add(). */
+/** A pending store in the browser's IndexedDB, kept across visits; leaves are reserved with add(). */
 export function indexedDbPendingStore(
   options: { name?: string; factory?: IDBFactory } = {},
 ): QuantumPendingStore {
   return indexedDbStore(options.name ?? "okean-quantum-pending", isPendingMessage, options.factory);
 }
 
-/** Thrown when a different message is already signed for the account's live leaf. */
+/**
+ * Thrown when the account's live leaf already holds a different call: signed (send it again with
+ * resendPending), or reserved and not yet signed (finish it with executeQuantum and that call).
+ */
 export class PendingMessageError extends Error {
   override readonly name = "PendingMessageError";
   constructor(readonly pending: PendingQuantumMessage) {
     super(
-      `A different message is already signed for leaf ${pending.leaf}. Send that one again with ` +
-        "resendPending: signing a second message with one leaf would let it be forged.",
+      isSignedMessage(pending)
+        ? `A different message is already signed for leaf ${pending.leaf}. Send that one again ` +
+            "with resendPending: signing a second message with one leaf would let it be forged."
+        : `Leaf ${pending.leaf} is reserved for a different call, not yet signed. Finish it with ` +
+            "executeQuantum and that call: a leaf signs one message only.",
     );
   }
 }
 
-/** Thrown when a new message would not land, so it is neither stored nor sent. */
+/**
+ * Thrown when the leaf's reservation changed while its call was being signed: another writer
+ * dropped, finished or replaced it. The new signature was discarded and nothing was sent.
+ * `current` is what the leaf holds now, if anything; a signed message there can be sent with
+ * resendPending.
+ */
+export class QuantumReservationLostError extends Error {
+  override readonly name = "QuantumReservationLostError";
+  constructor(
+    readonly leaf: number,
+    readonly current: PendingQuantumMessage | undefined,
+  ) {
+    super(
+      `The reservation of leaf ${leaf} changed while it was being signed, so the signature was ` +
+        "discarded and nothing was sent." +
+        (current && isSignedMessage(current)
+          ? " A signed message is stored for the leaf: send it with resendPending."
+          : ""),
+    );
+  }
+}
+
+/**
+ * Thrown when the inner call, run from the account before signing, would fail. Nothing was
+ * signed and the leaf's reservation was dropped: its key is still unused.
+ */
 export class QuantumSimulationError extends Error {
   override readonly name = "QuantumSimulationError";
   constructor(
-    /** The account's error, when the revert named one. */
+    /** The target's error, when the revert named one the account's ABI knows. */
     readonly errorName: string | undefined,
     options?: { cause?: unknown },
   ) {
     super(
-      `The account would refuse this message${errorName ? ` (${errorName})` : ""}, so it was not ` +
-        "stored or sent. Its key is still unused.",
+      `The call would fail${errorName ? ` (${errorName})` : ""}, so nothing was signed. Its key ` +
+        "is still unused.",
       options,
     );
   }
@@ -599,15 +746,33 @@ export interface CreatedQuantumAccount {
 }
 
 /**
+ * Thrown by createQuantumAccount when the account holds another everyday key or daily cap than
+ * asked: someone created it first. `created` is the account as it is. Before any allowMarket on
+ * it, set the everyday key and daily cap through execute() (setEverydayKeyCall, setDailyCapCall).
+ */
+export class QuantumAccountDifferencesError extends Error {
+  override readonly name = "QuantumAccountDifferencesError";
+  constructor(readonly created: CreatedQuantumAccount) {
+    super(
+      `The account was created with other settings: ${created.differences
+        .map((d) => `${d.field} is ${d.actual}, not ${d.asked}`)
+        .join("; ")}. Change them through execute() before allowing any market.`,
+    );
+  }
+}
+
+/**
  * Creates the account of a tree derived from the master secret for the wallet's chain at
- * rotation 0, waits for it, and reports any difference between the everyday key and daily cap
- * asked for and those the account has.
+ * rotation 0, waits for it, and compares the everyday key and daily cap asked for with those the
+ * account has. Throws a QuantumAccountDifferencesError on any difference, unless
+ * `acceptDifferences` is true, when they are returned in `differences`.
  */
 export async function createQuantumAccount(
   wallet: WalletClient,
   client: PublicClient,
   p: Parameters<typeof buildCreateQuantumAccount>[0] & {
     tree: { keys: DerivedQuantumKeys };
+    acceptDifferences?: boolean;
   },
 ): Promise<CreatedQuantumAccount> {
   const chainId = chainIdOf(wallet);
@@ -636,7 +801,43 @@ export async function createQuantumAccount(
   if (dailyCap !== p.dailyCap) {
     differences.push({ field: "dailyCap", asked: `${p.dailyCap}`, actual: `${dailyCap}` });
   }
-  return { hash, account, everydayKey, dailyCap, differences };
+  const created = { hash, account, everydayKey, dailyCap, differences };
+  if (differences.length > 0 && p.acceptDifferences !== true) {
+    throw new QuantumAccountDifferencesError(created);
+  }
+  return created;
+}
+
+/** Inner gas for the settings calls below, well above what they use. */
+export const SETTINGS_GAS = 100_000n;
+
+/** The call that sets the account's everyday key, to sign with executeQuantum. */
+export function setEverydayKeyCall(account: Address, everydayKey: Address): QuantumCall {
+  return {
+    target: account,
+    value: 0n,
+    data: encodeFunctionData({
+      abi: quantumAccountAbi,
+      functionName: "setEverydayKey",
+      args: [everydayKey],
+    }),
+    gas: SETTINGS_GAS,
+  };
+}
+
+/** The call that sets the account's daily cap, to sign with executeQuantum. */
+export function setDailyCapCall(account: Address, dailyCap: bigint): QuantumCall {
+  if (dailyCap < 0n) throw new RangeError("The daily cap must not be negative.");
+  return {
+    target: account,
+    value: 0n,
+    data: encodeFunctionData({
+      abi: quantumAccountAbi,
+      functionName: "setDailyCap",
+      args: [dailyCap],
+    }),
+    gas: SETTINGS_GAS,
+  };
 }
 
 /** execute(target, value, data, gas, pqSig) on `account`. */
@@ -653,7 +854,7 @@ function callOf(message: PendingQuantumMessage): QuantumCall {
   return { target: message.target, value: message.value, data: message.data, gas: message.gas };
 }
 
-function sendPending(wallet: WalletClient, message: PendingQuantumMessage): Promise<Hash> {
+function sendPending(wallet: WalletClient, message: SignedQuantumMessage): Promise<Hash> {
   return send(
     wallet,
     buildQuantumExecute({ account: message.account, call: callOf(message), pqSig: message.pqSig }),
@@ -703,55 +904,129 @@ async function withAccountLock<T>(
 }
 
 /**
- * Simulates execute() with `pqSig` at `blockNumber` from `from`. Resolves when it would land, or
- * would fail only for want of gas sent with it (NotEnoughGas); otherwise throws a
- * QuantumSimulationError.
+ * The gas eth_call needs so the call itself gets `gas`: the transaction's intrinsic cost, with
+ * the calldata floor, on top.
  */
-async function checkLands(
+function simulationGas(call: QuantumCall): bigint {
+  const bytes = (call.data ?? "0x").slice(2).match(/../g) ?? [];
+  const zeros = BigInt(bytes.filter((b) => b === "00").length);
+  const others = BigInt(bytes.length) - zeros;
+  const standard = 21_000n + call.gas + 4n * zeros + 16n * others;
+  const floor = 21_000n + 10n * zeros + 40n * others;
+  return standard > floor ? standard : floor;
+}
+
+/**
+ * Runs the inner call alone from the account at `blockNumber`, as execute() would make it, with
+ * its value, data and gas. Never runs execute() and needs no signature. Throws a
+ * QuantumSimulationError if it would fail.
+ */
+async function simulateInnerCall(
   client: PublicClient,
-  from: Address,
   account: Address,
   call: QuantumCall,
-  pqSig: Hex,
   blockNumber: bigint,
 ): Promise<void> {
   try {
-    await client.simulateContract({
-      ...buildQuantumExecute({ account, call, pqSig }),
-      account: from,
+    await client.call({
+      account,
+      to: call.target,
+      value: call.value ?? 0n,
+      data: call.data ?? "0x",
+      gas: simulationGas(call),
       blockNumber,
     });
   } catch (error) {
-    const reverted =
-      error instanceof BaseError
-        ? error.walk((e) => e instanceof ContractFunctionRevertedError)
-        : null;
-    const name =
-      reverted instanceof ContractFunctionRevertedError ? reverted.data?.errorName : undefined;
-    if (name === "NotEnoughGas") return;
+    let name: string | undefined;
+    const raw = error instanceof BaseError ? revertData(error) : undefined;
+    if (raw) {
+      try {
+        name = decodeErrorResult({ abi: quantumAccountAbi, data: raw }).errorName;
+      } catch {
+        // Not one of the account's errors.
+      }
+    }
     throw new QuantumSimulationError(name, { cause: error });
   }
 }
+
+/** The revert data an eth_call error carries, if any. */
+function revertData(error: BaseError): Hex | undefined {
+  const hex = (value: unknown): value is Hex => typeof value === "string" && value.startsWith("0x");
+  const found = error.walk((e) => {
+    const data = (e as { data?: unknown }).data;
+    return hex(data) || hex((data as { data?: unknown } | undefined)?.data);
+  }) as { data?: Hex | { data?: Hex } } | null;
+  const data = found?.data;
+  return typeof data === "string" ? data : data?.data;
+}
+
+type LiveAccount = Awaited<ReturnType<typeof readQuantumAccount>>;
+type ExecuteParams = {
+  account: Address;
+  tree: QuantumTree;
+  call: QuantumCall;
+  pending: QuantumPendingStore;
+  /** Run the inner call from the account before signing, refusing it if it fails. Default true. */
+  simulate?: boolean;
+};
 
 /**
  * Signs `call` with the account's next one-time key and sends execute() from `wallet` (any
  * account may send it: the signature is the authority).
  *
- * The whole of it (reading the account, signing, storing and sending) holds the account's lock:
- * an in-process mutex, and navigator.locks where it exists. The account is read at one block.
- * Before signing it looks in `pending` for a message at the live leaf: the same call is sent
- * again exactly as stored, never signed anew; a different call is refused with a
- * PendingMessageError. A new message is signed only within the gas bounds, simulated with its
- * signature, and stored (insert-if-absent) before it is sent; one the account would refuse is
- * neither stored nor sent (QuantumSimulationError). Refuses keys that are not the account's tree.
+ * The whole of it holds the account's lock: an in-process mutex, and navigator.locks where it
+ * exists. The account is read at one block, and every check uses that block. In order:
+ * 1. The leaf is reserved for this call in `pending` (insert-if-absent). If it already holds a
+ *    signed message for the same call, that message is sent again exactly as stored; a reserved,
+ *    unsigned one for the same call is finished; a different call is refused with a
+ *    PendingMessageError.
+ * 2. Every check runs before any signature exists: gas within maxSignableGas, the last leaf's
+ *    rotate rules including the account's hadRoot and hadPubSeed, and unless `simulate` is false
+ *    the inner call run alone from the account (QuantumSimulationError). A failed check drops the
+ *    reservation and throws, so the key stays unused.
+ * 3. The call is signed, the signed message is stored under the reservation, and then sent.
+ * Refuses keys that are not the account's tree.
  */
 export async function executeQuantum(
   wallet: WalletClient,
   client: PublicClient,
-  p: { account: Address; tree: QuantumTree; call: QuantumCall; pending: QuantumPendingStore },
+  p: ExecuteParams,
 ): Promise<Hash> {
   const chainId = chainIdOf(wallet);
   return withAccountLock(chainId, p.account, () => executeHeld(wallet, client, chainId, p));
+}
+
+/** A random id for one writer's reservation. */
+function newOwner(): string {
+  return bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+}
+
+/**
+ * Reserves the live leaf for `call`. Returns the stored entry: this writer's new reservation, an
+ * unsigned reservation of another writer for the same call (which may be finished but never
+ * dropped), or a signed message for the same call to send again. A different call is refused.
+ */
+async function reserve(
+  pending: QuantumPendingStore,
+  key: string,
+  reservation: PendingQuantumMessage,
+  call: QuantumCall,
+): Promise<PendingQuantumMessage> {
+  let stored = await pending.get(key);
+  if (!stored) {
+    try {
+      await pending.add(key, reservation);
+      return reservation;
+    } catch (error) {
+      if (!(error instanceof StoreKeyExistsError)) throw error;
+      // Another writer reserved this leaf first: theirs is the leaf's call.
+      stored = await pending.get(key);
+      if (!stored) throw error;
+    }
+  }
+  if (!sameCall(stored, call)) throw new PendingMessageError(stored);
+  return stored;
 }
 
 /** executeQuantum's work, for a caller that already holds the account's lock. */
@@ -759,54 +1034,71 @@ async function executeHeld(
   wallet: WalletClient,
   client: PublicClient,
   chainId: number,
-  p: { account: Address; tree: QuantumTree; call: QuantumCall; pending: QuantumPendingStore },
-  live?: Awaited<ReturnType<typeof readQuantumAccount>>,
+  p: ExecuteParams,
+  live?: LiveAccount,
 ): Promise<Hash> {
-  const from = wallet.account?.address;
-  if (!from) throw new Error("The wallet client has no account: create it with one.");
+  if (!wallet.account?.address) {
+    throw new Error("The wallet client has no account: create it with one.");
+  }
   const state = live ?? (await readQuantumAccount(client, p.account));
   if (state.root !== lower(p.tree.root) || state.pubSeed !== lower(p.tree.keys.pubSeed)) {
     throw new Error("These keys are not the account's current tree.");
   }
   const key = pendingKey(chainId, p.account, state.root, state.nextLeaf);
-  const stored = await p.pending.get(key);
-  if (stored) {
-    if (!sameCall(stored, p.call)) throw new PendingMessageError(stored);
-    return sendPending(wallet, stored);
-  }
-  const limits = await readSigningLimits(client, p.account, state.blockNumber);
-  const { digest, pqSig } = signQuantumCall({ ...p, chainId, leaf: state.nextLeaf, limits });
-  await checkLands(client, from, p.account, p.call, pqSig, state.blockNumber);
-  const message: PendingQuantumMessage = {
-    chainId,
-    account: lower(p.account),
-    root: state.root,
-    leaf: state.nextLeaf,
-    target: lower(p.call.target),
-    value: p.call.value ?? 0n,
-    gas: p.call.gas,
-    data: lower(p.call.data ?? "0x"),
-    digest,
-    pqSig,
-  };
+  const owner = newOwner();
+  const reserved = await reserve(
+    p.pending,
+    key,
+    {
+      chainId,
+      account: lower(p.account),
+      root: state.root,
+      leaf: state.nextLeaf,
+      target: lower(p.call.target),
+      value: p.call.value ?? 0n,
+      gas: p.call.gas,
+      data: lower(p.call.data ?? "0x"),
+      owner,
+    },
+    p.call,
+  );
+  if (isSignedMessage(reserved)) return sendPending(wallet, reserved);
+
+  let signed: SignedQuantumMessage;
   try {
-    await p.pending.add(key, message);
-  } catch (error) {
-    if (!(error instanceof StoreKeyExistsError)) throw error;
-    // Another writer stored a message for this leaf first: that one is the leaf's message.
-    const first = await p.pending.get(key);
-    if (!first || !sameCall(first, p.call)) {
-      throw first ? new PendingMessageError(first) : error;
+    const [limits, rotateHistory] = await Promise.all([
+      readSigningLimits(client, p.account, state.blockNumber),
+      isRotateCall(p.account, p.call)
+        ? readRotateHistory(client, p.account, p.call.data ?? "0x", state.blockNumber)
+        : undefined,
+    ]);
+    const signable = { ...p, chainId, leaf: state.nextLeaf, limits, rotateHistory };
+    // Every check signQuantumCall makes, before anything is signed.
+    checkSignable(signable);
+    if (p.simulate !== false) {
+      await simulateInnerCall(client, p.account, p.call, state.blockNumber);
     }
-    return sendPending(wallet, first);
+    const { digest, pqSig } = signQuantumCall({ ...signable, tree: p.tree });
+    signed = { ...reserved, digest, pqSig };
+  } catch (error) {
+    // No signature exists. Only this writer's own reservation is dropped, and only while it is
+    // still unsigned: another writer's same-call reservation is theirs to finish.
+    if (reserved.owner === owner) await p.pending.replace(key, reserved, undefined);
+    throw error;
   }
-  return sendPending(wallet, message);
+  // The signature goes only into the reservation it was signed for. Anything else there now
+  // means another writer moved on: the signature is discarded and nothing is sent.
+  if (!(await p.pending.replace(key, reserved, signed))) {
+    throw new QuantumReservationLostError(state.nextLeaf, await p.pending.get(key));
+  }
+  return sendPending(wallet, signed);
 }
 
 /**
- * Sends again the stored message for the account's live leaf, if there is one; null when there is
- * none. Anyone may send it, and a stored message passed the signer's checks, so while its leaf is
- * live it can land. Holds the account's lock like executeQuantum.
+ * Sends again the signed message for the account's live leaf, if there is one; null when there
+ * is none. A leaf reserved but not signed is refused with a PendingMessageError: finish it with
+ * executeQuantum. Anyone may send a signed message, and it passed the signer's checks, so while
+ * its leaf is live it can land. Holds the account's lock like executeQuantum.
  */
 export async function resendPending(
   wallet: WalletClient,
@@ -817,7 +1109,9 @@ export async function resendPending(
   return withAccountLock(chainId, p.account, async () => {
     const live = await readQuantumAccount(client, p.account);
     const stored = await p.pending.get(pendingKey(chainId, p.account, live.root, live.nextLeaf));
-    return stored ? sendPending(wallet, stored) : null;
+    if (!stored) return null;
+    if (!isSignedMessage(stored)) throw new PendingMessageError(stored);
+    return sendPending(wallet, stored);
   });
 }
 
@@ -825,8 +1119,9 @@ export async function resendPending(
  * Moves the account to `next`, the tree `master` derives for the following rotation, through a
  * plain rotate() signed with the current tree, with at least ROTATE_GAS. Adopts the account first
  * (see adoptQuantumAccount), holds its lock and goes through the pending store like
- * executeQuantum. Refuses a next tree that is not that derivation, or whose root is zero or the
- * current one.
+ * executeQuantum, so every check, including the account's hadRoot and hadPubSeed for the next
+ * tree, runs before anything is signed. Refuses a next tree that is not that derivation, or whose
+ * root is zero, the current one or one the account has had.
  */
 export async function rotateQuantumAccount(
   wallet: WalletClient,
