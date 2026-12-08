@@ -1,14 +1,25 @@
 import {
+  concat,
+  createPublicClient,
   createWalletClient,
   custom,
   decodeFunctionData,
   encodeAbiParameters,
   encodeFunctionData,
+  encodeErrorResult,
+  encodeFunctionResult,
   encodePacked,
+  getAbiItem,
+  getAddress,
+  hexToBigInt,
   hexToBytes,
   keccak256,
+  numberToHex,
+  pad,
   parseTransaction,
   stringToHex,
+  toEventSelector,
+  zeroAddress,
   type Address,
   type Chain,
   type Hex,
@@ -21,26 +32,33 @@ import { elysiumTestnet, robinhood } from "../src/chains.js";
 import {
   adoptQuantumAccount,
   buildCreateQuantumAccount,
+  CALL_OVERHEAD,
   buildEveryday,
   createQuantumAccount,
   everyday,
   executeQuantum,
   indexedDbPendingStore,
   isRotateCall,
+  maxSignableGas,
   memoryPendingStore,
   pendingKey,
   PendingMessageError,
+  predictQuantumAccount,
+  QuantumSimulationError,
   quantumLockName,
   quantumAccountAbi,
   quantumAccountFactoryAbi,
   quantumDigest,
   readNextLeaf,
+  readQuantumAccount,
   resendPending,
   ROTATE_GAS,
   rotateQuantumAccount,
   signQuantumCall,
   type QuantumCall,
+  type QuantumPendingStore,
 } from "../src/quantum/account.js";
+import { StoreKeyExistsError } from "../src/quantum/stores.js";
 import {
   buildQuantumTree,
   decodePqSig,
@@ -331,44 +349,42 @@ describe("H3: one master secret, a separate tree per chain and rotation", () => 
   });
 
   it("adopts an account only when its public seed is this secret's for the chain", async () => {
-    const account = randomAddress();
-    const adopted = await adoptQuantumAccount(fakeClient({ nextLeaf: 9n, root, pubSeed }, CHAIN), {
+    const account = predicted(pubSeed, root);
+    const adopted = await adoptQuantumAccount(fakeClient({ nextLeaf: 9n, root, pubSeed }), {
       account,
       master,
+      factory: FACTORY,
     });
     expect(adopted).toMatchObject({ chainId: CHAIN, rotation: 0, seed, pubSeed, nextLeaf: 9 });
-
-    const third = quantumKeysFor(master, CHAIN, 3);
-    await expect(
-      adoptQuantumAccount(fakeClient({ nextLeaf: 0n, root, pubSeed: third.pubSeed }, CHAIN), {
-        account,
-        master,
-      }),
-    ).resolves.toMatchObject({ rotation: 3 });
 
     // The same account settings made on the other testnet: not this chain's tree.
     const twin = quantumKeysFor(master, 46630, 0);
     await expect(
-      adoptQuantumAccount(fakeClient({ nextLeaf: 0n, root, pubSeed: twin.pubSeed }, CHAIN), {
-        account,
+      adoptQuantumAccount(fakeClient({ nextLeaf: 0n, root, pubSeed: twin.pubSeed }), {
+        account: predicted(twin.pubSeed, root),
         master,
+        factory: FACTORY,
       }),
     ).rejects.toThrow("not one this secret derives for chain 99801");
     await expect(
-      adoptQuantumAccount(fakeClient({ nextLeaf: 0n, root, pubSeed }, CHAIN), {
+      adoptQuantumAccount(fakeClient({ nextLeaf: 0n, root, pubSeed }), {
         account,
         master: newQuantumMaster(),
+        factory: FACTORY,
       }),
     ).rejects.toThrow("not one this secret derives");
   });
 
   it("creates an account only with the wallet chain's rotation-0 tree", async () => {
     const { wallet, sent } = fakeWallet(elysiumTestnet);
-    const factory = randomAddress();
-    const everydayKey = randomAddress();
     const other = { keys: quantumKeysFor(master, 46630, 0), root };
     await expect(
-      createQuantumAccount(wallet, { factory, everydayKey, tree: other, dailyCap: 1n }),
+      createQuantumAccount(wallet, fakeClient({ nextLeaf: 0n, root, pubSeed }), {
+        factory: FACTORY,
+        everydayKey: randomAddress(),
+        tree: other,
+        dailyCap: 1n,
+      }),
     ).rejects.toThrow("derived for that chain at rotation 0");
     expect(sent).toHaveLength(0);
   });
@@ -529,6 +545,7 @@ describe("the public tree cache", () => {
     const wrong = { ...tree, keys: { ...tree.keys, seed: keccak256(seed) } };
     expect(() =>
       signQuantumCall({
+        limits: LIMITS,
         tree: wrong,
         chainId: CHAIN,
         account: randomAddress(),
@@ -573,16 +590,178 @@ function fakeWallet(chain: Chain, options: { refuseSend?: boolean } = {}) {
   return { wallet, sent };
 }
 
+/** The signing bounds of the fake chain unless a test sets others. */
+const LIMITS = { maxCallGas: 10_000_000n, blockGasLimit: 30_000_000n };
+const FACTORY = randomAddress();
+
+/** The address the fake factory gives the tree (`pubSeed`, `root`). */
+function predicted(pubSeed: Hex, root: Hex): Address {
+  return getAddress(
+    `0x${keccak256(concat([pubSeed.toLowerCase() as Hex, root.toLowerCase() as Hex])).slice(26)}`,
+  );
+}
+
+interface AccountView {
+  nextLeaf: bigint;
+  root: Hex;
+  pubSeed: Hex;
+}
+
+/** What the fake chain holds; tests may change it as they go. */
+interface FakeChainState extends AccountView {
+  everydayKey?: Address;
+  dailyCap?: bigint;
+  maxCallGas?: bigint;
+  gasLimit?: bigint;
+  /** The latest block, or one block per eth_blockNumber when a list. */
+  blocks?: bigint[];
+  /** The account as it was at a block, when it differs from the latest. */
+  at?: (block: bigint) => AccountView | undefined;
+  /** What execute() reverts with when simulated; it succeeds otherwise. */
+  executeRevert?: { errorName: string; args?: readonly unknown[] };
+  /** The factory's AccountCreated records. */
+  created?: { account: Address; everydayKey: Address; pubSeed: Hex; root: Hex; dailyCap: bigint }[];
+  /** Each eth_call waits this long, and is logged, so overlapping work would show. */
+  delayMs?: number;
+  log?: string[];
+}
+
+const BLOCK = 100n;
+const quantumAbis = [...quantumAccountAbi, ...quantumAccountFactoryAbi];
+
+/**
+ * A real viem client on a fake node: eth_call is answered by decoding the call against the
+ * account's and factory's ABIs, at the block it asks for; `calls` records each call and its block.
+ */
+function fakeChain(state: FakeChainState, chainId: number = CHAIN) {
+  const calls: { functionName: string; block: string }[] = [];
+  let blockReads = 0;
+  const latest = () => {
+    const list = state.blocks ?? [BLOCK];
+    return list[Math.min(blockReads, list.length - 1)]!;
+  };
+  const request = async ({ method, params }: { method: string; params?: unknown[] }) => {
+    switch (method) {
+      case "eth_chainId":
+        return numberToHex(chainId);
+      case "eth_blockNumber": {
+        const block = latest();
+        blockReads++;
+        return numberToHex(block);
+      }
+      case "eth_getBlockByNumber": {
+        const [number] = params as [Hex];
+        return {
+          number,
+          hash: keccak256(number),
+          parentHash: keccak256("0x00"),
+          timestamp: "0x1",
+          gasLimit: numberToHex(state.gasLimit ?? LIMITS.blockGasLimit),
+          gasUsed: "0x0",
+          baseFeePerGas: "0x1",
+          transactions: [],
+        };
+      }
+      case "eth_call": {
+        const [tx, tag] = params as [{ data: Hex }, Hex];
+        const { functionName, args } = decodeFunctionData({ abi: quantumAbis, data: tx.data });
+        calls.push({ functionName, block: tag });
+        if (state.delayMs) {
+          state.log?.push(`read ${functionName}`);
+          await new Promise((done) => setTimeout(done, state.delayMs));
+        }
+        const view = (tag.startsWith("0x") ? state.at?.(hexToBigInt(tag)) : undefined) ?? state;
+        const results: Record<string, unknown> = {
+          nextLeaf: view.nextLeaf,
+          root: view.root,
+          pubSeed: view.pubSeed,
+          everydayKey: state.everydayKey ?? zeroAddress,
+          dailyCap: state.dailyCap ?? 0n,
+          MAX_CALL_GAS: state.maxCallGas ?? LIMITS.maxCallGas,
+        };
+        if (functionName === "predictAddress") {
+          const [seedArg, rootArg] = args as [Hex, Hex];
+          return encodeFunctionResult({
+            abi: quantumAbis,
+            functionName,
+            result: predicted(seedArg, rootArg),
+          });
+        }
+        if (functionName === "execute") {
+          if (state.executeRevert) {
+            throw Object.assign(new Error("execution reverted"), {
+              code: 3,
+              data: encodeErrorResult({
+                abi: quantumAccountAbi,
+                errorName: state.executeRevert.errorName,
+                args: state.executeRevert.args ?? [],
+              } as never),
+            });
+          }
+          return "0x";
+        }
+        return encodeFunctionResult({
+          abi: quantumAbis,
+          functionName,
+          result: results[functionName],
+        } as never);
+      }
+      case "eth_getLogs": {
+        const [filter] = params as [{ topics?: (Hex | null)[] }];
+        const wanted = filter.topics?.[1]?.toLowerCase();
+        const event = getAbiItem({ abi: quantumAccountFactoryAbi, name: "AccountCreated" });
+        return (state.created ?? [])
+          .filter((c) => !wanted || pad(c.account).toLowerCase() === wanted)
+          .map((c, i) => ({
+            address: FACTORY,
+            topics: [toEventSelector(event), pad(c.account), pad(c.everydayKey)],
+            data: encodeAbiParameters(
+              [{ type: "bytes32" }, { type: "bytes32" }, { type: "uint256" }],
+              [c.pubSeed, c.root, c.dailyCap],
+            ),
+            blockNumber: numberToHex(BLOCK - 50n),
+            blockHash: keccak256("0x01"),
+            transactionHash: keccak256(numberToHex(i)),
+            transactionIndex: "0x0",
+            logIndex: numberToHex(i),
+            removed: false,
+          }));
+      }
+      case "eth_getTransactionReceipt": {
+        const [hash] = params as [Hex];
+        return {
+          transactionHash: hash,
+          blockNumber: numberToHex(BLOCK + 1n),
+          blockHash: keccak256("0x02"),
+          status: "0x1",
+          logs: [],
+          from: zeroAddress,
+          to: FACTORY,
+          gasUsed: "0x1",
+          cumulativeGasUsed: "0x1",
+          effectiveGasPrice: "0x1",
+          type: "0x2",
+          transactionIndex: "0x0",
+          contractAddress: null,
+          logsBloom: `0x${"00".repeat(256)}`,
+        };
+      }
+      default:
+        throw new Error(`unexpected ${method}`);
+    }
+  };
+  const chain = chainId === robinhood.id ? robinhood : elysiumTestnet;
+  const client = createPublicClient({
+    chain,
+    transport: custom({ request }),
+    pollingInterval: 1,
+  }) as PublicClient;
+  return { client, calls };
+}
+
 /** A client on `chainId` that answers the account's views from `state`, which tests may change. */
-function fakeClient(
-  state: { nextLeaf: bigint; root: Hex; pubSeed: Hex },
-  chainId: number = CHAIN,
-): PublicClient {
-  return {
-    getChainId: async () => chainId,
-    readContract: async ({ functionName }: { functionName: keyof typeof state }) =>
-      state[functionName],
-  } as unknown as PublicClient;
+function fakeClient(state: FakeChainState, chainId: number = CHAIN): PublicClient {
+  return fakeChain(state, chainId).client;
 }
 
 /** The execute() calls in `sent`, decoded. */
@@ -622,7 +801,14 @@ describe("signing account calls", () => {
       quantumDigest({ ...at, call: { target: call.target, value: 0n, data: "0x", gas: 1n } }),
     );
     expect(() =>
-      signQuantumCall({ tree, chainId: CHAIN, account, leaf: 3, call: { ...call, gas: 0n } }),
+      signQuantumCall({
+        limits: LIMITS,
+        tree,
+        chainId: CHAIN,
+        account,
+        leaf: 3,
+        call: { ...call, gas: 0n },
+      }),
     ).toThrow("gas must be above zero");
   });
 
@@ -649,14 +835,28 @@ describe("signing account calls", () => {
         { ...rotate, data: `${rotate.data!}00` as Hex },
         { target: randomAddress(), value: 1n, gas: 21_000n },
       ]) {
-        expect(() => signQuantumCall({ tree, chainId: CHAIN, account, leaf: 1023, call })).toThrow(
-          "signs only a plain rotate()",
-        );
+        expect(() =>
+          signQuantumCall({ limits: LIMITS, tree, chainId: CHAIN, account, leaf: 1023, call }),
+        ).toThrow("signs only a plain rotate()");
       }
-      const signed = signQuantumCall({ tree, chainId: CHAIN, account, leaf: 1023, call: rotate });
+      const signed = signQuantumCall({
+        limits: LIMITS,
+        tree,
+        chainId: CHAIN,
+        account,
+        leaf: 1023,
+        call: rotate,
+      });
       expect(oqa1Verify(pubSeed, root, signed.digest, signed.signature)).toBe(true);
       expect(() =>
-        signQuantumCall({ tree, chainId: CHAIN, account, leaf: 1024, call: rotate }),
+        signQuantumCall({
+          limits: LIMITS,
+          tree,
+          chainId: CHAIN,
+          account,
+          leaf: 1024,
+          call: rotate,
+        }),
       ).toThrow("used every one-time key");
     });
   });
@@ -750,7 +950,7 @@ describe("H2: execute and rotate go through the pending store", () => {
   });
 
   it("rotates through the store to the next derived tree only", async () => {
-    const account = randomAddress();
+    const account = predicted(pubSeed, root);
     const pending = memoryPendingStore();
     const client = fakeClient({ nextLeaf: 1023n, root, pubSeed });
     const { wallet, sent } = fakeWallet(elysiumTestnet);
@@ -764,7 +964,14 @@ describe("H2: execute and rotate go through the pending store", () => {
       [{ keys: nextKeys, root }, "new and not zero"],
     ] as const) {
       await expect(
-        rotateQuantumAccount(wallet, client, { account, master, tree, next, pending }),
+        rotateQuantumAccount(wallet, client, {
+          account,
+          master,
+          factory: FACTORY,
+          tree,
+          next,
+          pending,
+        }),
       ).rejects.toThrow(message);
     }
     expect(sent).toHaveLength(0);
@@ -772,6 +979,7 @@ describe("H2: execute and rotate go through the pending store", () => {
     await rotateQuantumAccount(wallet, client, {
       account,
       master,
+      factory: FACTORY,
       tree,
       next: { keys: nextKeys, root: nextRoot },
       pending,
@@ -793,6 +1001,7 @@ describe("H2: execute and rotate go through the pending store", () => {
     await rotateQuantumAccount(wallet, client, {
       account,
       master,
+      factory: FACTORY,
       tree,
       next: { keys: nextKeys, root: nextRoot },
       pending,
@@ -880,7 +1089,9 @@ describe("account helpers", () => {
     await expect(
       everyday(wallet, { account, target: randomAddress(), data: "0x" }),
     ).rejects.toThrow("testnets only");
-    await expect(adoptQuantumAccount(client, { account, master })).rejects.toThrow("testnets only");
+    await expect(
+      adoptQuantumAccount(client, { account, master, factory: FACTORY }),
+    ).rejects.toThrow("testnets only");
     expect(sent).toHaveLength(0);
   });
 
@@ -894,11 +1105,18 @@ describe("account helpers", () => {
       RangeError,
     );
     const { wallet, sent } = fakeWallet(elysiumTestnet);
-    await createQuantumAccount(wallet, {
+    const client = fakeClient({ nextLeaf: 0n, root, pubSeed, everydayKey, dailyCap: 500n });
+    const created = await createQuantumAccount(wallet, client, {
       factory,
       everydayKey,
       tree: { keys: quantumKeysFor(master, CHAIN, 0), root },
       dailyCap: 500n,
+    });
+    expect(created).toMatchObject({
+      account: predicted(pubSeed, root),
+      everydayKey,
+      dailyCap: 500n,
+      differences: [],
     });
     const tx = parseTransaction(sent[0]!);
     expect(decodeFunctionData({ abi: quantumAccountFactoryAbi, data: tx.data! }).args).toEqual([
@@ -949,15 +1167,13 @@ function fakeLocks() {
 }
 
 /** A client whose reads take a moment and are logged, so overlapping work would show. */
-function slowClient(state: { nextLeaf: bigint; root: Hex; pubSeed: Hex }, log: string[]) {
-  return {
-    getChainId: async () => CHAIN,
-    readContract: async ({ functionName }: { functionName: keyof typeof state }) => {
-      log.push(`read ${functionName}`);
-      await new Promise((done) => setTimeout(done, 5));
-      return state[functionName];
-    },
-  } as unknown as PublicClient;
+function slowClient(state: AccountView, log: string[]) {
+  return fakeClient({ ...state, delayMs: 5, log });
+}
+
+/** Whether `log` shows every read of `account`'s state before the first send. */
+function readsBeforeSend(log: string[]): string[] {
+  return log.slice(0, log.indexOf("send")).filter((entry) => /nextLeaf|root|pubSeed/.test(entry));
 }
 
 describe("one lock per chain and account around read, sign, store and send", () => {
@@ -995,9 +1211,9 @@ describe("one lock per chain and account around read, sign, store and send", () 
     expect(results[1]?.status).toBe("rejected");
     expect((results[1] as PromiseRejectedResult).reason).toBeInstanceOf(PendingMessageError);
     expect(sent).toHaveLength(1);
-    // The second call read nothing until the first had sent.
-    expect(log.indexOf("send")).toBe(3);
-    expect(log.slice(4).every((entry) => entry.startsWith("read"))).toBe(true);
+    // The second call read nothing of the account until the first had sent.
+    expect(log.filter((entry) => entry === "send")).toHaveLength(1);
+    expect(readsBeforeSend(log)).toEqual(["read nextLeaf", "read root", "read pubSeed"]);
     expect(requested).toEqual([quantumLockName(CHAIN, account), quantumLockName(CHAIN, account)]);
   });
 
@@ -1014,12 +1230,19 @@ describe("one lock per chain and account around read, sign, store and send", () 
   it("holds the lock once for a rotate and for a resend, without waiting on itself", async () => {
     const { locks, requested } = fakeLocks();
     vi.stubGlobal("navigator", { locks });
-    const account = randomAddress();
+    const account = predicted(pubSeed, root);
     const pending = memoryPendingStore();
     const client = fakeClient({ nextLeaf: 1023n, root, pubSeed });
     const { wallet, sent } = fakeWallet(elysiumTestnet);
     const next = { keys: quantumKeysFor(master, CHAIN, 1), root: keccak256(stringToHex("next")) };
-    await rotateQuantumAccount(wallet, client, { account, master, tree, next, pending });
+    await rotateQuantumAccount(wallet, client, {
+      account,
+      master,
+      factory: FACTORY,
+      tree,
+      next,
+      pending,
+    });
     await resendPending(wallet, client, { account, pending });
     expect(sent).toHaveLength(2);
     expect(executes(sent)[1]?.pqSig).toBe(executes(sent)[0]?.pqSig);
@@ -1036,5 +1259,340 @@ describe("one lock per chain and account around read, sign, store and send", () 
     vi.stubGlobal("navigator", undefined);
     await resendPending(wallet, client, { account, pending });
     expect(sent).toHaveLength(2);
+  });
+});
+
+describe("N1: one tree, one account", () => {
+  it("asks the factory for the tree's address", async () => {
+    const { client, calls } = fakeChain({ nextLeaf: 0n, root, pubSeed });
+    expect(await predictQuantumAccount(client, { factory: FACTORY, pubSeed, root })).toBe(
+      predicted(pubSeed, root),
+    );
+    expect(calls.map((c) => c.functionName)).toEqual(["predictAddress"]);
+  });
+
+  it("refuses a second account guarded by the same tree", async () => {
+    const twin = randomAddress();
+    await expect(
+      adoptQuantumAccount(fakeClient({ nextLeaf: 0n, root, pubSeed }), {
+        account: twin,
+        master,
+        factory: FACTORY,
+      }),
+    ).rejects.toThrow("not the one the factory makes");
+  });
+
+  it("adopts a rotated account by the tree it was created with, from the factory's record", async () => {
+    const first = quantumKeysFor(master, CHAIN, 0);
+    const third = quantumKeysFor(master, CHAIN, 3);
+    const firstRoot = keccak256(stringToHex("the first tree's root"));
+    const account = predicted(first.pubSeed, firstRoot);
+    const live = { nextLeaf: 4n, root, pubSeed: third.pubSeed };
+    const record = {
+      account,
+      everydayKey: randomAddress(),
+      pubSeed: first.pubSeed,
+      root: firstRoot,
+      dailyCap: 1n,
+    };
+    await expect(
+      adoptQuantumAccount(fakeClient({ ...live, created: [record] }), {
+        account,
+        master,
+        factory: FACTORY,
+      }),
+    ).resolves.toMatchObject({ rotation: 3, pubSeed: third.pubSeed, root, nextLeaf: 4 });
+    await expect(
+      adoptQuantumAccount(fakeClient(live), { account, master, factory: FACTORY }),
+    ).rejects.toThrow("no record of creating this account");
+    const other = { ...record, root: keccak256(firstRoot) };
+    await expect(
+      adoptQuantumAccount(fakeClient({ ...live, created: [other] }), {
+        account,
+        master,
+        factory: FACTORY,
+      }),
+    ).rejects.toThrow("not the one the factory makes");
+  });
+
+  it("reports an everyday key or cap that differs from the request after creation", async () => {
+    const everydayKey = randomAddress();
+    const someoneElse = randomAddress();
+    const { wallet } = fakeWallet(elysiumTestnet);
+    const created = await createQuantumAccount(
+      wallet,
+      fakeClient({ nextLeaf: 0n, root, pubSeed, everydayKey: someoneElse, dailyCap: 7n }),
+      {
+        factory: FACTORY,
+        everydayKey,
+        tree: { keys: quantumKeysFor(master, CHAIN, 0), root },
+        dailyCap: 500n,
+      },
+    );
+    expect(created.account).toBe(predicted(pubSeed, root));
+    expect(created.differences).toEqual([
+      { field: "everydayKey", asked: everydayKey, actual: someoneElse },
+      { field: "dailyCap", asked: "500", actual: "7" },
+    ]);
+  });
+});
+
+describe("N2: only messages that can land are stored", () => {
+  const account = predicted(pubSeed, root);
+  const rotateTo = (newPubSeed: Hex, newRoot: Hex, gas = ROTATE_GAS): QuantumCall => ({
+    target: account,
+    value: 0n,
+    gas,
+    data: encodeFunctionData({
+      abi: quantumAccountAbi,
+      functionName: "rotate",
+      args: [newPubSeed, newRoot],
+    }),
+  });
+  const nextPubSeed = quantumKeysFor(master, CHAIN, 1).pubSeed;
+  const nextRoot = keccak256(stringToHex("a next root"));
+
+  it("bounds the gas by MAX_CALL_GAS and half the block gas limit less the overhead", () => {
+    expect(maxSignableGas({ maxCallGas: 10_000_000n, blockGasLimit: 30_000_000n })).toBe(
+      10_000_000n,
+    );
+    expect(maxSignableGas({ maxCallGas: 10_000_000n, blockGasLimit: 15_000_000n })).toBe(
+      7_500_000n - CALL_OVERHEAD,
+    );
+    const limits = { maxCallGas: 10_000_000n, blockGasLimit: 15_000_000n };
+    const call = { target: randomAddress(), gas: 7_460_000n };
+    expect(() =>
+      signQuantumCall({ tree, chainId: CHAIN, account, leaf: 3, call, limits }),
+    ).not.toThrow();
+    expect(() =>
+      signQuantumCall({
+        tree,
+        chainId: CHAIN,
+        account,
+        leaf: 3,
+        call: { ...call, gas: 7_460_001n },
+        limits,
+      }),
+    ).toThrow("at most 7460000");
+  });
+
+  it("at the last leaf, requires ROTATE_GAS and a rotate the account would take", () => {
+    const sign = (call: QuantumCall) => () =>
+      signQuantumCall({ tree, chainId: CHAIN, account, leaf: 1023, call, limits: LIMITS });
+    expect(sign(rotateTo(nextPubSeed, nextRoot, ROTATE_GAS - 1n))).toThrow("at least 100000 gas");
+    expect(sign(rotateTo(nextPubSeed, `0x${"00".repeat(32)}`))).toThrow("new, non-zero root");
+    expect(sign(rotateTo(nextPubSeed, root))).toThrow("new, non-zero root");
+    expect(sign(rotateTo(pubSeed, nextRoot))).toThrow("new, non-zero root");
+    expect(sign(rotateTo(nextPubSeed, nextRoot))).not.toThrow();
+  });
+
+  it("neither stores nor sends a message the account would refuse", async () => {
+    for (const executeRevert of [
+      { errorName: "InvalidSignature" },
+      { errorName: "CallGasTooHigh", args: [80_000n, 50_000n] },
+      { errorName: "InvalidRotate" },
+    ]) {
+      const pending = memoryPendingStore();
+      const { wallet, sent } = fakeWallet(elysiumTestnet);
+      const client = fakeClient({ nextLeaf: 5n, root, pubSeed, executeRevert });
+      const error = await executeQuantum(wallet, client, {
+        account,
+        tree,
+        call: { target: randomAddress(), gas: 80_000n },
+        pending,
+      }).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(QuantumSimulationError);
+      expect((error as QuantumSimulationError).errorName).toBe(executeRevert.errorName);
+      expect(await pending.get(pendingKey(CHAIN, account, root, 5))).toBeUndefined();
+      expect(sent).toHaveLength(0);
+    }
+  });
+
+  it("stores and sends a message that fails only for want of gas sent with it", async () => {
+    const pending = memoryPendingStore();
+    const { wallet, sent } = fakeWallet(elysiumTestnet);
+    const client = fakeClient({
+      nextLeaf: 5n,
+      root,
+      pubSeed,
+      executeRevert: { errorName: "NotEnoughGas" },
+    });
+    await executeQuantum(wallet, client, {
+      account,
+      tree,
+      call: { target: randomAddress(), gas: 80_000n },
+      pending,
+    });
+    expect(await pending.get(pendingKey(CHAIN, account, root, 5))).toBeDefined();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("refuses gas above the chain's bound before signing", async () => {
+    const pending = memoryPendingStore();
+    const { wallet, sent } = fakeWallet(elysiumTestnet);
+    const { client, calls } = fakeChain({ nextLeaf: 5n, root, pubSeed, gasLimit: 1_000_000n });
+    await expect(
+      executeQuantum(wallet, client, {
+        account,
+        tree,
+        call: { target: randomAddress(), gas: 460_001n },
+        pending,
+      }),
+    ).rejects.toThrow("at most 460000");
+    expect(calls.some((c) => c.functionName === "execute")).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("rotates with at least ROTATE_GAS", async () => {
+    const { wallet } = fakeWallet(elysiumTestnet);
+    await expect(
+      rotateQuantumAccount(wallet, fakeClient({ nextLeaf: 1023n, root, pubSeed }), {
+        account,
+        master,
+        factory: FACTORY,
+        tree,
+        next: { keys: quantumKeysFor(master, CHAIN, 1), root: nextRoot },
+        pending: memoryPendingStore(),
+        gas: ROTATE_GAS - 1n,
+      }),
+    ).rejects.toThrow("at least 100000 gas");
+  });
+});
+
+describe("N3: an in-process lock always, and pending writes that never overwrite", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("makes calls in one process take turns where navigator.locks does not exist", async () => {
+    vi.stubGlobal("navigator", {});
+    const account = randomAddress();
+    const pending = memoryPendingStore();
+    const log: string[] = [];
+    const client = slowClient({ nextLeaf: 30n, root, pubSeed }, log);
+    const { wallet, sent } = fakeWallet(elysiumTestnet);
+    const logged = {
+      ...wallet,
+      writeContract: async (args: Parameters<typeof wallet.writeContract>[0]) => {
+        log.push("send");
+        return wallet.writeContract(args);
+      },
+    } as typeof wallet;
+    const call = (value: bigint) => ({ target: account, value, gas: 50_000n });
+    const results = await Promise.allSettled([
+      executeQuantum(logged, client, { account, tree, call: call(1n), pending }),
+      executeQuantum(logged, client, { account, tree, call: call(2n), pending }),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
+    expect((results[1] as PromiseRejectedResult).reason).toBeInstanceOf(PendingMessageError);
+    expect(sent).toHaveLength(1);
+    expect(readsBeforeSend(log)).toEqual(["read nextLeaf", "read root", "read pubSeed"]);
+  });
+
+  it("refuses to add a second message under one key, in memory and in IndexedDB", async () => {
+    const message = {
+      chainId: CHAIN,
+      account: randomAddress(),
+      root,
+      leaf: 1,
+      target: randomAddress(),
+      value: 1n,
+      gas: 1n,
+      data: "0x" as Hex,
+      digest: keccak256("0x01"),
+      pqSig: "0x01" as Hex,
+    };
+    for (const store of [
+      memoryPendingStore(),
+      indexedDbPendingStore({ name: `pending-${Math.random()}`, factory: indexedDB }),
+    ]) {
+      await store.add("k", message);
+      await expect(store.add("k", { ...message, value: 2n })).rejects.toBeInstanceOf(
+        StoreKeyExistsError,
+      );
+      expect((await store.get("k"))?.value).toBe(1n);
+    }
+  });
+
+  it("sends the message another process stored first, or refuses a different one", async () => {
+    const account = randomAddress();
+    const client = fakeClient({ nextLeaf: 8n, root, pubSeed });
+    const key = pendingKey(CHAIN, account, root, 8);
+    const call = { target: account, value: 1n, gas: 50_000n };
+    const theirs = {
+      chainId: CHAIN,
+      account: account.toLowerCase() as Address,
+      root,
+      leaf: 8,
+      target: account.toLowerCase() as Address,
+      value: 1n,
+      gas: 50_000n,
+      data: "0x" as Hex,
+      digest: keccak256("0x02"),
+      pqSig: encodePqSig(oqa1Sign(tree, 8, keccak256("0x02"))),
+    };
+    /** A store another process writes to between this one's read and its write. */
+    const racing = (other: typeof theirs): QuantumPendingStore => {
+      const inner = memoryPendingStore();
+      let reads = 0;
+      return {
+        get: (k) => (reads++ === 0 ? Promise.resolve(undefined) : inner.get(k)),
+        add: async (k, v) => {
+          await inner.add(key, other);
+          return inner.add(k, v);
+        },
+        delete: (k) => inner.delete(k),
+      };
+    };
+
+    const same = fakeWallet(elysiumTestnet);
+    await executeQuantum(same.wallet, client, { account, tree, call, pending: racing(theirs) });
+    expect(executes(same.sent)[0]?.pqSig).toBe(theirs.pqSig);
+
+    const different = fakeWallet(elysiumTestnet);
+    await expect(
+      executeQuantum(different.wallet, client, {
+        account,
+        tree,
+        call,
+        pending: racing({ ...theirs, value: 9n }),
+      }),
+    ).rejects.toBeInstanceOf(PendingMessageError);
+    expect(different.sent).toHaveLength(0);
+  });
+});
+
+describe("N4: the account is read at one pinned block", () => {
+  it("reads nextLeaf, root and pubSeed, the limits and the simulation at one block", async () => {
+    const account = randomAddress();
+    const newer = quantumKeysFor(master, CHAIN, 1);
+    // The chain moves on between reads: at block 101 the account has rotated.
+    const state: FakeChainState = {
+      nextLeaf: 0n,
+      root: keccak256(root),
+      pubSeed: newer.pubSeed,
+      blocks: [100n, 101n],
+      at: (block) => (block === 100n ? { nextLeaf: 12n, root, pubSeed } : undefined),
+    };
+    const { client, calls } = fakeChain(state);
+    const { wallet, sent } = fakeWallet(elysiumTestnet);
+    await executeQuantum(wallet, client, {
+      account,
+      tree,
+      call: { target: randomAddress(), gas: 50_000n },
+      pending: memoryPendingStore(),
+    });
+    expect(new Set(calls.map((c) => c.block))).toEqual(new Set([numberToHex(100n)]));
+    expect(calls.map((c) => c.functionName)).toEqual([
+      "nextLeaf",
+      "root",
+      "pubSeed",
+      "MAX_CALL_GAS",
+      "execute",
+    ]);
+    expect(decodePqSig(executes(sent)[0]!.pqSig).leaf).toBe(12);
+
+    const live = await readQuantumAccount(client, account, 100n);
+    expect(live).toEqual({ nextLeaf: 12, root, pubSeed, blockNumber: 100n });
   });
 });

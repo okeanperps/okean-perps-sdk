@@ -315,15 +315,24 @@ const master = newQuantumMaster();
 const cache = indexedDbTreeCache();
 const keys = quantumKeysFor(master, wallet.chain.id, 0);
 const tree = await loadQuantumTree(keys, { cache, onProgress: (done) => showProgress(done) });
-await createQuantumAccount(wallet, { factory, everydayKey, tree, dailyCap: 1_000_000_000n });
+
+// One account per tree: the factory's address for it. If someone created it first with another
+// everyday key or cap, `differences` says so; both can be changed through execute().
+const { account, differences } = await createQuantumAccount(wallet, client, {
+  factory,
+  everydayKey,
+  tree,
+  dailyCap: 1_000_000_000n,
+});
 
 // Later, or on another device: the account's current keys, refused unless they are this
-// secret's for this chain.
-const adopted = await adoptQuantumAccount(client, { account, master });
+// secret's for this chain and the account is the one the factory makes for its first tree.
+const adopted = await adoptQuantumAccount(client, { account, master, factory });
 const current = await loadQuantumTree(adopted, { cache });
 
 // Anything, including moving funds out: signed with the account's next leaf, read from the chain.
-// `gas` is the inner call's gas, which the account guarantees and signs.
+// `gas` is the inner call's gas, which the account guarantees and signs: at most the account's
+// MAX_CALL_GAS and half the block gas limit, less the account's 40,000 overhead.
 const pending = indexedDbPendingStore();
 await executeQuantum(wallet, client, {
   account,
@@ -344,24 +353,36 @@ await everyday(everydayWallet, { account, target: market, data: depositMarginCal
 ```
 
 A one-time key that signs two different messages can be forged, so `executeQuantum` and
-`rotateQuantumAccount` take a required pending store. Before signing they look for a message at
-the account's live `nextLeaf`: the same call is sent again exactly as stored, and a different call
-is refused with a `PendingMessageError`. A new message is stored with its signature before it is
-sent, and while its leaf is live it can always land, so there is never a reason to sign another.
-`indexedDbPendingStore` keeps messages across visits, `memoryPendingStore` for a script, and any
-store with `get`, `set` and `delete` works.
+`rotateQuantumAccount` take a required pending store. They read the account's `nextLeaf`, root and
+public seed at one block, then look for a message at that leaf: the same call is sent again
+exactly as stored, and a different call is refused with a `PendingMessageError`. A new message is
+signed only if it can land: its gas within the bounds above, and `execute` simulated with the new
+signature must succeed, or fail only with `NotEnoughGas` (more gas sent with the transaction
+fixes that). Anything else is refused with a `QuantumSimulationError`, and the key stays unused.
+The message and its signature are then stored, insert-if-absent, before it is sent. A stored
+message passed these checks, so while its leaf is live it can land, and there is never a reason
+to sign another.
 
-`executeQuantum`, `rotateQuantumAccount` and `resendPending` each hold one exclusive lock per
-chain and account (`navigator.locks`, named by `quantumLockName(chainId, account)`) from reading
-`nextLeaf` through signing and storing to sending, so the tabs and workers of one site take turns
-and never sign twice for one leaf. Where `navigator.locks` does not exist, such as older Node
-versions, they run without the lock, and only one caller at a time may use an account there. The
-lock and the pending store cover one browser: sign from one browser or device at a time.
+Pending stores write with `add`, which fails with a `StoreKeyExistsError` instead of replacing a
+stored message; if another writer stored one first, that message is sent, or a different call is
+refused. `indexedDbPendingStore` keeps messages across visits (IndexedDB `add`) and
+`memoryPendingStore` keeps them in one process; any store with `get`, `add` and `delete` works.
+Processes that share an account must share one pending store.
+
+`executeQuantum`, `rotateQuantumAccount` and `resendPending` each hold the account's lock from
+reading it through signing and storing to sending: always an in-process lock per chain and
+account, so calls in one script or page take turns, and also `navigator.locks` (named by
+`quantumLockName(chainId, account)`) where it exists, so the tabs and workers of one site take
+turns too. The locks and the pending store cover one device: sign from one browser or device at a
+time.
 
 The last leaf, 1023, signs only a plain `rotate()` (the account itself, no value, nothing but the
-call), exactly as the account checks it. `rotateQuantumAccount` moves the account to the tree the
-master secret derives for the next rotation, and refuses any other, a zero root or the current
-one. Roots and public seeds are compared and stored in lowercase.
+call) with at least `ROTATE_GAS` (100,000) to a new, non-zero root and a new public seed, as the
+account checks it. `rotateQuantumAccount` moves the account to the tree the master secret derives
+for the next rotation, and refuses any other, a zero root or the current one. Rotate well before
+the last key. An account keeps the address of its first tree, so adopting a rotated account reads
+that tree's root from the factory's `AccountCreated` log; give `fromBlock` (the factory's deploy
+block) where the RPC limits how far back logs are searched. Roots and public seeds are compared and stored in lowercase.
 
 Building a tree takes about 17 to 20 seconds in Node on a current laptop processor; the time is
 all keccak256. `loadQuantumTree` builds it once per tree, in slices that give the page's thread

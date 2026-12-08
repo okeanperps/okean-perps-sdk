@@ -11,10 +11,33 @@ export interface QuantumStore<T> {
   delete(key: string): Promise<void>;
 }
 
+/**
+ * A store that writes insert-if-absent: add() fails with a StoreKeyExistsError when the key is
+ * already there, so a second writer cannot replace the first one's value.
+ */
+export interface QuantumAddStore<T> {
+  get(key: string): Promise<T | undefined>;
+  add(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+/** Thrown by add() when the key already holds a value. */
+export class StoreKeyExistsError extends Error {
+  override readonly name = "StoreKeyExistsError";
+  constructor(readonly key: string) {
+    super(`The store already holds ${key}.`);
+  }
+}
+
 /** A store in memory, for one session or for scripts. Values are copied in and out. */
-export function memoryStore<T>(): QuantumStore<T> {
+export function memoryStore<T>(): QuantumStore<T> & QuantumAddStore<T> {
   const entries = new Map<string, T>();
   return {
+    add: (key, value) => {
+      if (entries.has(key)) return Promise.reject(new StoreKeyExistsError(key));
+      entries.set(key, structuredClone(value));
+      return Promise.resolve();
+    },
     get: (key) => {
       const value = entries.get(key);
       return Promise.resolve(value === undefined ? undefined : structuredClone(value));
@@ -40,7 +63,7 @@ export function indexedDbStore<T>(
   name: string,
   accept: (value: unknown) => value is T,
   factory?: IDBFactory,
-): QuantumStore<T> {
+): QuantumStore<T> & QuantumAddStore<T> {
   let opened: Promise<IDBDatabase> | undefined;
 
   function database(): Promise<IDBDatabase> {
@@ -66,7 +89,8 @@ export function indexedDbStore<T>(
     return new Promise<R>((resolve, reject) => {
       const transaction = db.transaction(STORE, mode);
       const request = action(transaction.objectStore(STORE));
-      const failed = () => reject(transaction.error ?? new Error("IndexedDB refused the request."));
+      const failed = () =>
+        reject(request.error ?? transaction.error ?? new Error("IndexedDB refused the request."));
       transaction.oncomplete = () => resolve(request.result);
       transaction.onerror = failed;
       transaction.onabort = failed;
@@ -80,6 +104,16 @@ export function indexedDbStore<T>(
     },
     async set(key, value) {
       await run("readwrite", (store) => store.put(value, key));
+    },
+    async add(key, value) {
+      try {
+        await run("readwrite", (store) => store.add(value, key));
+      } catch (error) {
+        if ((error as { name?: unknown } | null)?.name === "ConstraintError") {
+          throw new StoreKeyExistsError(key);
+        }
+        throw error;
+      }
     },
     async delete(key) {
       await run("readwrite", (store) => store.delete(key));

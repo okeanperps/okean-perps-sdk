@@ -12,6 +12,9 @@
  * the chains themselves still use ordinary elliptic-curve keys.
  */
 import {
+  BaseError,
+  ContractFunctionRevertedError,
+  decodeAbiParameters,
   encodeAbiParameters,
   encodeFunctionData,
   keccak256,
@@ -35,7 +38,12 @@ import {
   type QuantumSignature,
   type QuantumTree,
 } from "./oqa1.js";
-import { indexedDbStore, memoryStore, type QuantumStore } from "./stores.js";
+import {
+  indexedDbStore,
+  memoryStore,
+  StoreKeyExistsError,
+  type QuantumAddStore,
+} from "./stores.js";
 
 /** The account functions and views the helpers use, with the names and types of OQA1 rev 2. */
 export const quantumAccountAbi = [
@@ -93,9 +101,65 @@ export const quantumAccountAbi = [
     inputs: [],
     outputs: [{ name: "", type: "bytes32" }],
   },
+  {
+    type: "function",
+    name: "everydayKey",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "dailyCap",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "MAX_CALL_GAS",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "error",
+    name: "WrongLeaf",
+    inputs: [
+      { name: "expected", type: "uint256" },
+      { name: "given", type: "uint256" },
+    ],
+  },
+  { type: "error", name: "TreeUsedUp", inputs: [] },
+  { type: "error", name: "LastLeafIsForRotate", inputs: [] },
+  { type: "error", name: "InvalidSignature", inputs: [] },
+  { type: "error", name: "NotEnoughGas", inputs: [] },
+  {
+    type: "error",
+    name: "CallGasTooHigh",
+    inputs: [
+      { name: "gas", type: "uint256" },
+      { name: "max", type: "uint256" },
+    ],
+  },
+  { type: "error", name: "RotateFailed", inputs: [] },
+  { type: "error", name: "InvalidRotate", inputs: [] },
 ] as const;
 
-/** The factory function that creates an account. */
+/** The factory's record of each account it creates. */
+const accountCreatedEvent = {
+  type: "event",
+  name: "AccountCreated",
+  inputs: [
+    { name: "account", type: "address", indexed: true },
+    { name: "everydayKey", type: "address", indexed: true },
+    { name: "pubSeed", type: "bytes32", indexed: false },
+    { name: "root", type: "bytes32", indexed: false },
+    { name: "dailyCap", type: "uint256", indexed: false },
+  ],
+} as const;
+
+/** The factory's functions and event the helpers use. */
 export const quantumAccountFactoryAbi = [
   {
     type: "function",
@@ -109,14 +173,27 @@ export const quantumAccountFactoryAbi = [
     ],
     outputs: [{ name: "", type: "address" }],
   },
+  {
+    type: "function",
+    name: "predictAddress",
+    stateMutability: "view",
+    inputs: [
+      { name: "pubSeed", type: "bytes32" },
+      { name: "root", type: "bytes32" },
+    ],
+    outputs: [{ name: "", type: "address" }],
+  },
+  accountCreatedEvent,
 ] as const;
 
 const MESSAGE_TAG = stringToHex("OQA1msg", { size: 32 });
 const ROTATE_SELECTOR = toFunctionSelector("rotate(bytes32,bytes32)");
 /** The calldata length of a plain rotate: selector and two words. */
 const ROTATE_DATA_BYTES = 68;
-/** Inner gas signed for a rotate(), which only writes the account's own storage. */
+/** The least inner gas the account accepts for its last leaf's rotate(), and the default. */
 export const ROTATE_GAS = 100_000n;
+/** Gas the account needs beyond the inner call's, as its execute() checks it. */
+export const CALL_OVERHEAD = 40_000n;
 const ZERO_ROOT = `0x${"00".repeat(32)}`;
 
 /** Roots, public seeds and calldata as stored and compared: lowercase hex. */
@@ -186,10 +263,56 @@ export function isRotateCall(account: Address, call: QuantumCall): boolean {
   );
 }
 
+/** The bounds a signed call's inner gas must respect to be able to land. */
+export interface QuantumSigningLimits {
+  /** The account's MAX_CALL_GAS. */
+  maxCallGas: bigint;
+  /** The chain's block gas limit. */
+  blockGasLimit: bigint;
+}
+
+/**
+ * The most inner gas a message may sign: the account's MAX_CALL_GAS, and no more than half a
+ * block once the account's own overhead is added.
+ */
+export function maxSignableGas(limits: QuantumSigningLimits): bigint {
+  const halfBlock = limits.blockGasLimit / 2n - CALL_OVERHEAD;
+  return halfBlock < limits.maxCallGas ? halfBlock : limits.maxCallGas;
+}
+
+/** The account's MAX_CALL_GAS and the block gas limit, at `blockNumber`. */
+export async function readSigningLimits(
+  client: PublicClient,
+  account: Address,
+  blockNumber: bigint,
+): Promise<QuantumSigningLimits> {
+  const [maxCallGas, block] = await Promise.all([
+    client.readContract({
+      address: account,
+      abi: quantumAccountAbi,
+      functionName: "MAX_CALL_GAS",
+      blockNumber,
+    }),
+    client.getBlock({ blockNumber }),
+  ]);
+  return { maxCallGas, blockGasLimit: block.gasLimit };
+}
+
+/** The new public seed and root a rotate() call carries. */
+function rotateArgs(data: Hex): { newPubSeed: Hex; newRoot: Hex } {
+  const [newPubSeed, newRoot] = decodeAbiParameters(
+    [{ type: "bytes32" }, { type: "bytes32" }],
+    `0x${data.slice(10)}`,
+  );
+  return { newPubSeed: lower(newPubSeed), newRoot: lower(newRoot) };
+}
+
 /**
  * Signs `call` from `account` with one-time key `leaf` of `tree`, which must be the account's
- * nextLeaf and root. The last leaf signs only a plain rotate(), so an account cannot run out of
- * keys unrotated. The signature is checked against the root before it is returned.
+ * nextLeaf and root. Refuses what could never land, since a stored message is the only one its
+ * leaf may sign: gas of zero or above maxSignableGas(limits), and at the last leaf anything but a
+ * plain rotate() with at least ROTATE_GAS to a new, non-zero root and a new public seed. The
+ * signature is checked against the root before it is returned.
  */
 export function signQuantumCall(p: {
   tree: QuantumTree;
@@ -197,17 +320,31 @@ export function signQuantumCall(p: {
   account: Address;
   leaf: number;
   call: QuantumCall;
+  limits: QuantumSigningLimits;
 }): { digest: Hex; signature: QuantumSignature; pqSig: Hex } {
   if (p.call.gas <= 0n) throw new RangeError("The inner call's gas must be above zero.");
+  const most = maxSignableGas(p.limits);
+  if (p.call.gas > most) {
+    throw new RangeError(`The inner call's gas must be at most ${most}, so the message can land.`);
+  }
   if (p.leaf >= OQA1_LEAVES) {
     throw new Error("This account has used every one-time key of its tree.");
   }
-  if (p.leaf === OQA1_LEAVES - 1 && !isRotateCall(p.account, p.call)) {
-    throw new Error(
-      "Only one one-time key is left: it signs only a plain rotate() of the account to a new tree.",
-    );
-  }
   const root = lower(p.tree.root);
+  if (p.leaf === OQA1_LEAVES - 1) {
+    if (!isRotateCall(p.account, p.call)) {
+      throw new Error(
+        "Only one one-time key is left: it signs only a plain rotate() of the account to a new tree.",
+      );
+    }
+    if (p.call.gas < ROTATE_GAS) {
+      throw new RangeError(`The last key's rotate() needs at least ${ROTATE_GAS} gas.`);
+    }
+    const { newPubSeed, newRoot } = rotateArgs(p.call.data ?? "0x");
+    if (newRoot === ZERO_ROOT || newRoot === root || newPubSeed === lower(p.tree.keys.pubSeed)) {
+      throw new Error("The last key's rotate() must move to a new, non-zero root and public seed.");
+    }
+  }
   const digest = quantumDigest({ ...p, root });
   const signature = oqa1Sign(p.tree, p.leaf, digest);
   if (!oqa1Verify(p.tree.keys.pubSeed, root, digest, signature)) {
@@ -232,15 +369,19 @@ export interface PendingQuantumMessage {
   pqSig: Hex;
 }
 
-/** Where signed messages wait until they land, by pendingKey. */
-export type QuantumPendingStore = QuantumStore<PendingQuantumMessage>;
+/**
+ * Where signed messages wait until they land, by pendingKey. Writes are insert-if-absent: add()
+ * fails with a StoreKeyExistsError rather than replace a stored message. Processes that share an
+ * account must share one pending store.
+ */
+export type QuantumPendingStore = QuantumAddStore<PendingQuantumMessage>;
 
 /** The pending store key of the message for one chain, account, root and leaf. */
 export function pendingKey(chainId: number, account: Address, root: Hex, leaf: number): string {
   return `oqa1-pending:${chainId}:${lower(account)}:${lower(root)}:${leaf}`;
 }
 
-/** A pending store in memory, for one session or for scripts. */
+/** A pending store in memory, for one process. */
 export function memoryPendingStore(): QuantumPendingStore {
   return memoryStore<PendingQuantumMessage>();
 }
@@ -259,7 +400,7 @@ function isPendingMessage(value: unknown): value is PendingQuantumMessage {
   );
 }
 
-/** A pending store in the browser's IndexedDB, kept across visits. */
+/** A pending store in the browser's IndexedDB, kept across visits, written with add(). */
 export function indexedDbPendingStore(
   options: { name?: string; factory?: IDBFactory } = {},
 ): QuantumPendingStore {
@@ -277,6 +418,22 @@ export class PendingMessageError extends Error {
   }
 }
 
+/** Thrown when a new message would not land, so it is neither stored nor sent. */
+export class QuantumSimulationError extends Error {
+  override readonly name = "QuantumSimulationError";
+  constructor(
+    /** The account's error, when the revert named one. */
+    readonly errorName: string | undefined,
+    options?: { cause?: unknown },
+  ) {
+    super(
+      `The account would refuse this message${errorName ? ` (${errorName})` : ""}, so it was not ` +
+        "stored or sent. Its key is still unused.",
+      options,
+    );
+  }
+}
+
 function sameCall(message: PendingQuantumMessage, call: QuantumCall): boolean {
   return (
     lower(message.target) === lower(call.target) &&
@@ -287,54 +444,115 @@ function sameCall(message: PendingQuantumMessage, call: QuantumCall): boolean {
 }
 
 /** The account's next one-time key: the only leaf it accepts. */
-export async function readNextLeaf(client: PublicClient, account: Address): Promise<number> {
+export async function readNextLeaf(
+  client: PublicClient,
+  account: Address,
+  blockNumber?: bigint,
+): Promise<number> {
   const leaf = await client.readContract({
     address: account,
     abi: quantumAccountAbi,
     functionName: "nextLeaf",
+    ...(blockNumber === undefined ? {} : { blockNumber }),
   });
   return Number(leaf);
 }
 
-/** The account's live leaf, root and public seed, with the root and seed in lowercase. */
+/**
+ * The account's live leaf, root and public seed, all read at one block (the latest unless
+ * given), with the root and seed in lowercase.
+ */
 export async function readQuantumAccount(
   client: PublicClient,
   account: Address,
-): Promise<{ nextLeaf: number; root: Hex; pubSeed: Hex }> {
-  const read = { address: account, abi: quantumAccountAbi } as const;
+  blockNumber?: bigint,
+): Promise<{ nextLeaf: number; root: Hex; pubSeed: Hex; blockNumber: bigint }> {
+  const at = blockNumber ?? (await client.getBlockNumber());
+  const read = { address: account, abi: quantumAccountAbi, blockNumber: at } as const;
   const [nextLeaf, root, pubSeed] = await Promise.all([
-    readNextLeaf(client, account),
+    readNextLeaf(client, account, at),
     client.readContract({ ...read, functionName: "root" }),
     client.readContract({ ...read, functionName: "pubSeed" }),
   ]);
-  return { nextLeaf, root: lower(root), pubSeed: lower(pubSeed) };
+  return { nextLeaf, root: lower(root), pubSeed: lower(pubSeed), blockNumber: at };
+}
+
+/** The address `factory` gives the account of the tree (`pubSeed`, `root`). */
+export async function predictQuantumAccount(
+  client: PublicClient,
+  p: { factory: Address; pubSeed: Hex; root: Hex; blockNumber?: bigint },
+): Promise<Address> {
+  return client.readContract({
+    address: p.factory,
+    abi: quantumAccountFactoryAbi,
+    functionName: "predictAddress",
+    args: [lower(p.pubSeed), lower(p.root)],
+    ...(p.blockNumber === undefined ? {} : { blockNumber: p.blockNumber }),
+  });
 }
 
 /** Rotations searched when adopting an account: over four million one-time keys' worth. */
 const MAX_ROTATIONS = 4096;
 
 /**
- * The keys of `account` on the client's chain, derived from `master`: the account's public seed
- * must be what `master` derives for this chain at some rotation. Refuses any other account, such
- * as one made with keys from another chain or another master secret.
+ * The keys of `account` on the client's chain, derived from `master`. Adopts only the one account
+ * this master's first tree makes on `factory`: the account's public seed must be one `master`
+ * derives for this chain, and the account must be `factory.predictAddress` of the tree it was
+ * created with, which is this master's rotation-0 tree. For an account that has rotated, that
+ * tree's root is read from the factory's AccountCreated log, searched from `fromBlock` (by
+ * default the chain's first block). Refuses any other account, such as a second account made
+ * with the same tree, one from another chain or one from another master secret.
  */
 export async function adoptQuantumAccount(
   client: PublicClient,
-  p: { account: Address; master: Hex },
-): Promise<DerivedQuantumKeys & { root: Hex; nextLeaf: number }> {
+  p: { account: Address; master: Hex; factory: Address; fromBlock?: bigint },
+): Promise<DerivedQuantumKeys & { root: Hex; nextLeaf: number; blockNumber: bigint }> {
   const chainId = await client.getChainId();
   testnetOnly(chainId);
   const live = await readQuantumAccount(client, p.account);
-  const first = quantumKeysFor(p.master, chainId, 0);
-  for (let rotation = 0; rotation < MAX_ROTATIONS; rotation++) {
-    const keys = rotation === 0 ? first : quantumKeysFor(p.master, chainId, rotation);
-    if (lower(keys.pubSeed) === live.pubSeed) {
-      return { ...keys, root: live.root, nextLeaf: live.nextLeaf };
-    }
+  let keys: DerivedQuantumKeys | undefined;
+  for (let rotation = 0; rotation < MAX_ROTATIONS && !keys; rotation++) {
+    const candidate = quantumKeysFor(p.master, chainId, rotation);
+    if (lower(candidate.pubSeed) === live.pubSeed) keys = candidate;
   }
-  throw new Error(
-    `This account's public seed is not one this secret derives for chain ${chainId}: it will not be used.`,
-  );
+  if (!keys) {
+    throw new Error(
+      `This account's public seed is not one this secret derives for chain ${chainId}: it will not be used.`,
+    );
+  }
+  const first = quantumKeysFor(p.master, chainId, 0);
+  const firstRoot =
+    keys.rotation === 0 ? live.root : await createdRoot(client, p, live.blockNumber);
+  const predicted = await predictQuantumAccount(client, {
+    factory: p.factory,
+    pubSeed: first.pubSeed,
+    root: firstRoot,
+    blockNumber: live.blockNumber,
+  });
+  if (lower(predicted) !== lower(p.account)) {
+    throw new Error(
+      "This account is not the one the factory makes for this secret's tree: it will not be used.",
+    );
+  }
+  return { ...keys, root: live.root, nextLeaf: live.nextLeaf, blockNumber: live.blockNumber };
+}
+
+/** The root `account` was created with, from the factory's AccountCreated log. */
+async function createdRoot(
+  client: PublicClient,
+  p: { account: Address; factory: Address; fromBlock?: bigint },
+  toBlock: bigint,
+): Promise<Hex> {
+  const logs = await client.getLogs({
+    address: p.factory,
+    event: accountCreatedEvent,
+    args: { account: p.account },
+    fromBlock: p.fromBlock ?? 0n,
+    toBlock,
+  });
+  const created = logs[0]?.args;
+  if (!created?.root) throw new Error("The factory has no record of creating this account.");
+  return lower(created.root);
 }
 
 function testnetOnly(chainId: number) {
@@ -366,23 +584,59 @@ export function buildCreateQuantumAccount(p: {
   } as const;
 }
 
+/** A created account, with what it holds compared with what was asked. */
+export interface CreatedQuantumAccount {
+  hash: Hash;
+  account: Address;
+  everydayKey: Address;
+  dailyCap: bigint;
+  /**
+   * What differs from the request. The factory makes one account per tree and returns an
+   * existing one unchanged, so someone may have created it first with other settings; both can
+   * be changed through execute().
+   */
+  differences: { field: "everydayKey" | "dailyCap"; asked: string; actual: string }[];
+}
+
 /**
- * Creates an account on the wallet's chain for a tree derived from the master secret for that
- * chain at rotation 0.
+ * Creates the account of a tree derived from the master secret for the wallet's chain at
+ * rotation 0, waits for it, and reports any difference between the everyday key and daily cap
+ * asked for and those the account has.
  */
 export async function createQuantumAccount(
   wallet: WalletClient,
+  client: PublicClient,
   p: Parameters<typeof buildCreateQuantumAccount>[0] & {
     tree: { keys: DerivedQuantumKeys };
   },
-): Promise<Hash> {
+): Promise<CreatedQuantumAccount> {
   const chainId = chainIdOf(wallet);
   if (p.tree.keys.chainId !== chainId || p.tree.keys.rotation !== 0) {
     throw new Error(
       `A new account on chain ${chainId} needs the tree derived for that chain at rotation 0.`,
     );
   }
-  return send(wallet, buildCreateQuantumAccount(p));
+  const account = await predictQuantumAccount(client, {
+    factory: p.factory,
+    pubSeed: p.tree.keys.pubSeed,
+    root: p.tree.root,
+  });
+  const hash = await send(wallet, buildCreateQuantumAccount(p));
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  if (receipt.status !== "success") throw new Error("Creating the account failed.");
+  const read = { address: account, abi: quantumAccountAbi, blockNumber: receipt.blockNumber };
+  const [everydayKey, dailyCap] = await Promise.all([
+    client.readContract({ ...read, functionName: "everydayKey" }),
+    client.readContract({ ...read, functionName: "dailyCap" }),
+  ]);
+  const differences: CreatedQuantumAccount["differences"] = [];
+  if (lower(everydayKey) !== lower(p.everydayKey)) {
+    differences.push({ field: "everydayKey", asked: p.everydayKey, actual: everydayKey });
+  }
+  if (dailyCap !== p.dailyCap) {
+    differences.push({ field: "dailyCap", asked: `${p.dailyCap}`, actual: `${dailyCap}` });
+  }
+  return { hash, account, everydayKey, dailyCap, differences };
 }
 
 /** execute(target, value, data, gas, pqSig) on `account`. */
@@ -395,14 +649,14 @@ export function buildQuantumExecute(p: { account: Address; call: QuantumCall; pq
   } as const;
 }
 
+function callOf(message: PendingQuantumMessage): QuantumCall {
+  return { target: message.target, value: message.value, data: message.data, gas: message.gas };
+}
+
 function sendPending(wallet: WalletClient, message: PendingQuantumMessage): Promise<Hash> {
   return send(
     wallet,
-    buildQuantumExecute({
-      account: message.account,
-      call: { target: message.target, value: message.value, data: message.data, gas: message.gas },
-      pqSig: message.pqSig,
-    }),
+    buildQuantumExecute({ account: message.account, call: callOf(message), pqSig: message.pqSig }),
   );
 }
 
@@ -411,30 +665,85 @@ export function quantumLockName(chainId: number, account: Address): string {
   return `oqa1-account:${chainId}:${lower(account)}`;
 }
 
+/** The tail of each lock name's queue in this process. */
+const mutexes = new Map<string, Promise<unknown>>();
+
+/** Runs `run` after every earlier holder of `name` in this process has finished. */
+async function withMutex<T>(name: string, run: () => Promise<T>): Promise<T> {
+  const before = mutexes.get(name) ?? Promise.resolve();
+  const turn = before.then(run, run);
+  const tail = turn.then(
+    () => undefined,
+    () => undefined,
+  );
+  mutexes.set(name, tail);
+  try {
+    return await turn;
+  } finally {
+    if (mutexes.get(name) === tail) mutexes.delete(name);
+  }
+}
+
 /**
- * Runs `run` holding the account's exclusive lock, so that no other tab or worker of this origin
- * reads, signs, stores or sends for the same account meanwhile. Where navigator.locks does not
- * exist it runs without one.
+ * Runs `run` holding the account's lock: always an in-process mutex, so calls in one script or
+ * page take turns, and also navigator.locks where it exists, so tabs and workers of one site
+ * take turns too.
  */
 async function withAccountLock<T>(
   chainId: number,
   account: Address,
   run: () => Promise<T>,
 ): Promise<T> {
-  const locks = (globalThis.navigator as Navigator | undefined)?.locks as LockManager | undefined;
-  if (typeof locks?.request !== "function") return run();
-  return locks.request(quantumLockName(chainId, account), { mode: "exclusive" }, run) as Promise<T>;
+  const name = quantumLockName(chainId, account);
+  return withMutex(name, () => {
+    const locks = (globalThis.navigator as Navigator | undefined)?.locks as LockManager | undefined;
+    if (typeof locks?.request !== "function") return run();
+    return locks.request(name, { mode: "exclusive" }, run) as Promise<T>;
+  });
 }
 
 /**
- * Signs `call` with the account's next one-time key, read from the chain, and sends execute()
- * from `wallet` (any account may send it: the signature is the authority).
+ * Simulates execute() with `pqSig` at `blockNumber` from `from`. Resolves when it would land, or
+ * would fail only for want of gas sent with it (NotEnoughGas); otherwise throws a
+ * QuantumSimulationError.
+ */
+async function checkLands(
+  client: PublicClient,
+  from: Address,
+  account: Address,
+  call: QuantumCall,
+  pqSig: Hex,
+  blockNumber: bigint,
+): Promise<void> {
+  try {
+    await client.simulateContract({
+      ...buildQuantumExecute({ account, call, pqSig }),
+      account: from,
+      blockNumber,
+    });
+  } catch (error) {
+    const reverted =
+      error instanceof BaseError
+        ? error.walk((e) => e instanceof ContractFunctionRevertedError)
+        : null;
+    const name =
+      reverted instanceof ContractFunctionRevertedError ? reverted.data?.errorName : undefined;
+    if (name === "NotEnoughGas") return;
+    throw new QuantumSimulationError(name, { cause: error });
+  }
+}
+
+/**
+ * Signs `call` with the account's next one-time key and sends execute() from `wallet` (any
+ * account may send it: the signature is the authority).
  *
- * The whole of it (reading nextLeaf, signing, storing and sending) runs under one lock per chain
- * and account (navigator.locks), so tabs and workers of one origin take turns. Before signing it
- * looks in `pending` for a message at the live leaf. The same call is sent again exactly as
- * stored, never signed anew; a different call is refused with a PendingMessageError. A new message
- * is stored, with its signature, before it is sent. Refuses keys that are not the account's tree.
+ * The whole of it (reading the account, signing, storing and sending) holds the account's lock:
+ * an in-process mutex, and navigator.locks where it exists. The account is read at one block.
+ * Before signing it looks in `pending` for a message at the live leaf: the same call is sent
+ * again exactly as stored, never signed anew; a different call is refused with a
+ * PendingMessageError. A new message is signed only within the gas bounds, simulated with its
+ * signature, and stored (insert-if-absent) before it is sent; one the account would refuse is
+ * neither stored nor sent (QuantumSimulationError). Refuses keys that are not the account's tree.
  */
 export async function executeQuantum(
   wallet: WalletClient,
@@ -451,23 +760,28 @@ async function executeHeld(
   client: PublicClient,
   chainId: number,
   p: { account: Address; tree: QuantumTree; call: QuantumCall; pending: QuantumPendingStore },
+  live?: Awaited<ReturnType<typeof readQuantumAccount>>,
 ): Promise<Hash> {
-  const live = await readQuantumAccount(client, p.account);
-  if (live.root !== lower(p.tree.root) || live.pubSeed !== lower(p.tree.keys.pubSeed)) {
+  const from = wallet.account?.address;
+  if (!from) throw new Error("The wallet client has no account: create it with one.");
+  const state = live ?? (await readQuantumAccount(client, p.account));
+  if (state.root !== lower(p.tree.root) || state.pubSeed !== lower(p.tree.keys.pubSeed)) {
     throw new Error("These keys are not the account's current tree.");
   }
-  const key = pendingKey(chainId, p.account, live.root, live.nextLeaf);
+  const key = pendingKey(chainId, p.account, state.root, state.nextLeaf);
   const stored = await p.pending.get(key);
   if (stored) {
     if (!sameCall(stored, p.call)) throw new PendingMessageError(stored);
     return sendPending(wallet, stored);
   }
-  const { digest, pqSig } = signQuantumCall({ ...p, chainId, leaf: live.nextLeaf });
+  const limits = await readSigningLimits(client, p.account, state.blockNumber);
+  const { digest, pqSig } = signQuantumCall({ ...p, chainId, leaf: state.nextLeaf, limits });
+  await checkLands(client, from, p.account, p.call, pqSig, state.blockNumber);
   const message: PendingQuantumMessage = {
     chainId,
     account: lower(p.account),
-    root: live.root,
-    leaf: live.nextLeaf,
+    root: state.root,
+    leaf: state.nextLeaf,
     target: lower(p.call.target),
     value: p.call.value ?? 0n,
     gas: p.call.gas,
@@ -475,14 +789,24 @@ async function executeHeld(
     digest,
     pqSig,
   };
-  await p.pending.set(key, message);
+  try {
+    await p.pending.add(key, message);
+  } catch (error) {
+    if (!(error instanceof StoreKeyExistsError)) throw error;
+    // Another writer stored a message for this leaf first: that one is the leaf's message.
+    const first = await p.pending.get(key);
+    if (!first || !sameCall(first, p.call)) {
+      throw first ? new PendingMessageError(first) : error;
+    }
+    return sendPending(wallet, first);
+  }
   return sendPending(wallet, message);
 }
 
 /**
  * Sends again the stored message for the account's live leaf, if there is one; null when there is
- * none. Anyone may send it, and while its leaf is live it can always land. Holds the account's
- * lock like executeQuantum.
+ * none. Anyone may send it, and a stored message passed the signer's checks, so while its leaf is
+ * live it can land. Holds the account's lock like executeQuantum.
  */
 export async function resendPending(
   wallet: WalletClient,
@@ -499,9 +823,10 @@ export async function resendPending(
 
 /**
  * Moves the account to `next`, the tree `master` derives for the following rotation, through a
- * plain rotate() signed with the current tree. Holds the account's lock and goes through the
- * pending store like executeQuantum. Refuses a next tree that is not that derivation, or whose
- * root is zero or the current one.
+ * plain rotate() signed with the current tree, with at least ROTATE_GAS. Adopts the account first
+ * (see adoptQuantumAccount), holds its lock and goes through the pending store like
+ * executeQuantum. Refuses a next tree that is not that derivation, or whose root is zero or the
+ * current one.
  */
 export async function rotateQuantumAccount(
   wallet: WalletClient,
@@ -509,6 +834,8 @@ export async function rotateQuantumAccount(
   p: {
     account: Address;
     master: Hex;
+    factory: Address;
+    fromBlock?: bigint;
     tree: QuantumTree;
     next: Pick<QuantumTree, "root" | "keys">;
     pending: QuantumPendingStore;
@@ -516,8 +843,10 @@ export async function rotateQuantumAccount(
   },
 ): Promise<Hash> {
   const chainId = chainIdOf(wallet);
+  const gas = p.gas ?? ROTATE_GAS;
+  if (gas < ROTATE_GAS) throw new RangeError(`A rotate() needs at least ${ROTATE_GAS} gas.`);
   return withAccountLock(chainId, p.account, async () => {
-    const adopted = await adoptQuantumAccount(client, { account: p.account, master: p.master });
+    const adopted = await adoptQuantumAccount(client, p);
     if (adopted.chainId !== chainId) {
       throw new Error("The wallet and the client are on different chains.");
     }
@@ -537,12 +866,19 @@ export async function rotateQuantumAccount(
       functionName: "rotate",
       args: [lower(expected.pubSeed), nextRoot],
     });
-    return executeHeld(wallet, client, chainId, {
-      account: p.account,
-      tree: p.tree,
-      pending: p.pending,
-      call: { target: p.account, value: 0n, data, gas: p.gas ?? ROTATE_GAS },
-    });
+    const live = await readQuantumAccount(client, p.account, adopted.blockNumber);
+    return executeHeld(
+      wallet,
+      client,
+      chainId,
+      {
+        account: p.account,
+        tree: p.tree,
+        pending: p.pending,
+        call: { target: p.account, value: 0n, data, gas },
+      },
+      live,
+    );
   });
 }
 
