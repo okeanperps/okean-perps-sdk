@@ -29,7 +29,8 @@ export const deployments = {
     "deployBlock": 34769282,
     "contracts": {
       "MarketFactory": "0xB9CEd4096Ff7a6703A49CF5e6Df1CF7dCb40D443",
-      "MarketDeployer": "0xCb223d87109A9C91Ec148604071C1A6E67770690"
+      "MarketDeployer": "0xCb223d87109A9C91Ec148604071C1A6E67770690",
+      "QuantumAccountFactory": "0x225d3f8670D52F201388929b318A924f5096C8D3"
     },
     "external": {
       "UniswapV3Factory": "0x99b44c12bDB596043c92d656022c36536D9bF085"
@@ -47,7 +48,8 @@ export const deployments = {
     "deployBlock": 162229704,
     "contracts": {
       "MarketFactory": "0xB9CEd4096Ff7a6703A49CF5e6Df1CF7dCb40D443",
-      "MarketDeployer": "0xCb223d87109A9C91Ec148604071C1A6E67770690"
+      "MarketDeployer": "0xCb223d87109A9C91Ec148604071C1A6E67770690",
+      "QuantumAccountFactory": "0x225d3f8670D52F201388929b318A924f5096C8D3"
     },
     "external": {
       "UniswapV3Factory": "0x99b44c12bDB596043c92d656022c36536D9bF085"

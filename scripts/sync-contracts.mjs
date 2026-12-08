@@ -105,12 +105,20 @@ function deployment(sourceDir, chainId) {
       ),
     },
   };
+  // The quantum account factory, on the chains whose file lists one.
+  const quantum = file.contracts?.QuantumAccountFactory !== undefined && {
+    QuantumAccountFactory: address(
+      file.contracts.QuantumAccountFactory,
+      `${where} contracts.QuantumAccountFactory`,
+    ),
+  };
   return {
     chainId,
     deployBlock: file.deployBlock,
     contracts: {
       MarketFactory: address(file.contracts?.MarketFactory, `${where} contracts.MarketFactory`),
       MarketDeployer: address(file.contracts?.MarketDeployer, `${where} contracts.MarketDeployer`),
+      ...quantum,
     },
     external: {
       UniswapV3Factory: address(

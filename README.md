@@ -467,7 +467,9 @@ const { request } = await client.simulateContract({ ...call, account: address })
 ## Contracts and addresses
 
 `deployments`, `deploymentFor(chainId)` and `factoryAddress(chainId)` hold each chain's addresses;
-a testnet's deployment also has `testTools`, which `testToolsFor(chainId)` returns. The ABIs are
+a testnet's deployment also has `testTools`, which `testToolsFor(chainId)` returns. On the chains
+that have one (the testnets for now), `quantumFactoryAddress(chainId)` is the quantum account
+factory, the `factory` the quantum account functions take. The ABIs are
 exported as `marketFactoryAbi`, `perpMarketAbi`, `poolTwapAdapterAbi` and the Uniswap v3
 interfaces the factory reads; `marketAbi` and `factoryAbi` add the margin token's errors. On the
 testnets, `faucetTokenAbi` is the test dollar token's and `testTokenLauncherAbi` the launcher's.

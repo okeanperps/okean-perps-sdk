@@ -20,6 +20,7 @@ import {
   marketAbi,
   marketFactoryAbi,
   perpMarketAbi,
+  quantumFactoryAddress,
   testTokenLauncherAbi,
   testToolsFor,
 } from "../src/contracts.js";
@@ -127,6 +128,23 @@ describe("deployments and ABIs, as copied from the okean-perps repository", () =
       expect(deploymentFor(chain.id).testTools).toBeUndefined();
       expect(() => testToolsFor(chain.id)).toThrow("not an Okean Perps testnet");
     }
+  });
+
+  it("has the quantum account factory on each testnet only", () => {
+    expect(quantumFactoryAddress(99801)).toBe("0x225d3f8670D52F201388929b318A924f5096C8D3");
+    expect(quantumFactoryAddress(46630)).toBe("0x225d3f8670D52F201388929b318A924f5096C8D3");
+    for (const chain of testnets) {
+      expect(quantumFactoryAddress(chain.id)).toBe(
+        deploymentFor(chain.id).contracts.QuantumAccountFactory,
+      );
+    }
+    for (const chain of chains) {
+      expect(deploymentFor(chain.id).contracts.QuantumAccountFactory).toBeUndefined();
+      expect(() => quantumFactoryAddress(chain.id)).toThrow(
+        "no Okean Perps quantum account factory",
+      );
+    }
+    expect(() => quantumFactoryAddress(1)).toThrow("does not run on chain 1");
   });
 
   it("keeps each chain's contracts apart", () => {

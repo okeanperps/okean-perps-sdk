@@ -23,6 +23,7 @@ export {
   marketFactoryAbi,
   perpMarketAbi,
   poolTwapAdapterAbi,
+  quantumFactoryAddress,
   testTokenLauncherAbi,
   testToolsFor,
   uniswapV3FactoryAbi,

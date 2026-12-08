@@ -32,7 +32,12 @@ export interface Deployment {
   chainId: OkeanChainId;
   /** The block read before the first deploy transaction: event history starts there. */
   deployBlock: number;
-  contracts: { MarketFactory: Address; MarketDeployer: Address };
+  contracts: {
+    MarketFactory: Address;
+    MarketDeployer: Address;
+    /** The quantum account factory, on the chains that have one (the testnets for now). */
+    QuantumAccountFactory?: Address;
+  };
   /** The Uniswap v3 factory whose pools markets are priced from. */
   external: { UniswapV3Factory: Address };
   /** Testnets only: the test tokens and the launcher for trying Okean Perps. */
@@ -59,6 +64,16 @@ export function deploymentFor(chainId: number): Deployment {
 /** The market factory on `chainId`: every market, tier and pool registration is read from it. */
 export function factoryAddress(chainId: number): Address {
   return deploymentFor(chainId).contracts.MarketFactory;
+}
+
+/**
+ * The quantum account factory on `chainId`, the `factory` the quantum account functions take;
+ * throws for a chain without one.
+ */
+export function quantumFactoryAddress(chainId: number): Address {
+  const factory = deploymentFor(chainId).contracts.QuantumAccountFactory;
+  if (!factory) throw new Error(`Chain ${chainId} has no Okean Perps quantum account factory.`);
+  return factory;
 }
 
 /** The test tools on testnet `chainId`; throws for a mainnet or a chain Okean Perps does not run on. */
