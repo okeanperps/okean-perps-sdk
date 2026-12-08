@@ -12,7 +12,7 @@
  */
 import { erc20Abi, type Address, type Hash, type WalletClient } from "viem";
 import { factoryAbi, faucetTokenAbi, marketAbi, testToolsFor } from "./contracts.js";
-import { toOkeanError } from "./errors.js";
+import { send } from "./send.js";
 import { TIER_INDEX, type Tier } from "./types.js";
 
 function positive(value: bigint, what: string): bigint {
@@ -163,23 +163,6 @@ export function buildFaucetClaim(p: { token: Address }) {
     functionName: "claim",
     args: [],
   } as const;
-}
-
-type Call = { address: Address; abi: readonly unknown[]; functionName: string; args?: unknown };
-
-/** Sends `call` from `wallet`'s account on `wallet`'s chain. */
-async function send(wallet: WalletClient, call: Call): Promise<Hash> {
-  const account = wallet.account;
-  if (!account) throw new Error("The wallet client has no account: create it with one.");
-  try {
-    return await wallet.writeContract({
-      ...call,
-      account,
-      chain: wallet.chain ?? null,
-    } as Parameters<WalletClient["writeContract"]>[0]);
-  } catch (error) {
-    throw toOkeanError(error) ?? error;
-  }
 }
 
 export function approveMarginToken(wallet: WalletClient, p: Parameters<typeof buildApprove>[0]) {

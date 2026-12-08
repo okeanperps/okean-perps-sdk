@@ -49,6 +49,7 @@
     "test": "vitest run",
     "test:int": "vitest run --config vitest.int.config.ts",
     "build": "node scripts/build.mjs",
+    "vectors": "node scripts/build.mjs && node scripts/quantum-vectors.mjs",
     "prepublishOnly": "npm run build"
   },
   "peerDependencies": {
@@ -58,6 +59,7 @@
     "@eslint/js": "10.0.1",
     "@types/node": "24.19.4",
     "eslint": "10.16.0",
+    "fake-indexeddb": "6.2.9",
     "globals": "17.15.0",
     "prettier": "3.10.1",
     "typescript": "6.0.3",

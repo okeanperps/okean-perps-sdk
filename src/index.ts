@@ -50,6 +50,10 @@ export * from "./read/faucet.js";
 export * from "./read/launch.js";
 export * from "./read/markets.js";
 export * from "./read/vault.js";
+export * from "./quantum/account.js";
+export * from "./quantum/oqa1.js";
+export * from "./quantum/stores.js";
+export * from "./quantum/treeCache.js";
 export {
   priceStatusOf,
   TIER_INDEX,

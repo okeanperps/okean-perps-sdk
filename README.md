@@ -276,6 +276,114 @@ A claim inside the cooldown throws an `OkeanContractError` named `FaucetCooldown
 is when the next claim opens. `TestTokenLauncher` creates a test token with a pool to launch a
 market on; its ABI is `testTokenLauncherAbi`. `testToolsFor` throws on a mainnet.
 
+## Quantum accounts
+
+A quantum account is a smart-contract wallet that trades on Okean Perps. Funds leave it only
+with a post-quantum, hash-based signature checked on-chain; an everyday key may only trade and
+provide liquidity inside the Okean markets the account allows, within a daily cap. The daily cap
+limits new deposits; money already in markets can still be lost through trades made with the
+everyday key. Quantum accounts run on the testnets only for now. The account protects the funds
+held in it; the chains themselves still use ordinary elliptic-curve keys.
+
+The signature scheme, OQA1, signs with one-time keys (WOTS+, w = 16, 67 chains) that are the 1024
+leaves of a Merkle tree; the account stores the tree's root and public seed and accepts each leaf
+once, in order. Every tree comes from one master secret, made on the user's device and never sent
+anywhere: `quantumKeysFor(master, chainId, rotation)` derives a separate tree for each chain and
+each rotation, so no one-time key is ever shared. Whoever holds the master secret can move the
+account's funds.
+
+```ts
+import {
+  adoptQuantumAccount,
+  createQuantumAccount,
+  everyday,
+  executeQuantum,
+  indexedDbPendingStore,
+  indexedDbTreeCache,
+  loadQuantumTree,
+  newQuantumMaster,
+  quantumKeysFor,
+  resendPending,
+} from "@okeanperps/sdk";
+import { encodeFunctionData, erc20Abi } from "viem";
+
+// One master secret for every chain; keep it secret and backed up.
+const master = newQuantumMaster();
+
+// The tree for this chain: about 1.1 million hashes the first time, with progress from 0 to 1 for
+// a progress bar; from the browser's cache afterwards.
+const cache = indexedDbTreeCache();
+const keys = quantumKeysFor(master, wallet.chain.id, 0);
+const tree = await loadQuantumTree(keys, { cache, onProgress: (done) => showProgress(done) });
+await createQuantumAccount(wallet, { factory, everydayKey, tree, dailyCap: 1_000_000_000n });
+
+// Later, or on another device: the account's current keys, refused unless they are this
+// secret's for this chain.
+const adopted = await adoptQuantumAccount(client, { account, master });
+const current = await loadQuantumTree(adopted, { cache });
+
+// Anything, including moving funds out: signed with the account's next leaf, read from the chain.
+// `gas` is the inner call's gas, which the account guarantees and signs.
+const pending = indexedDbPendingStore();
+await executeQuantum(wallet, client, {
+  account,
+  tree: current,
+  pending,
+  call: {
+    target: marginToken,
+    data: encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [to, amount] }),
+    gas: 100_000n,
+  },
+});
+
+// A message that has not landed yet: send exactly it again. Anyone may send it.
+await resendPending(wallet, client, { account, pending });
+
+// Inside allowed Okean markets, from the everyday key's wallet.
+await everyday(everydayWallet, { account, target: market, data: depositMarginCall });
+```
+
+A one-time key that signs two different messages can be forged, so `executeQuantum` and
+`rotateQuantumAccount` take a required pending store. Before signing they look for a message at
+the account's live `nextLeaf`: the same call is sent again exactly as stored, and a different call
+is refused with a `PendingMessageError`. A new message is stored with its signature before it is
+sent, and while its leaf is live it can always land, so there is never a reason to sign another.
+`indexedDbPendingStore` keeps messages across visits, `memoryPendingStore` for a script, and any
+store with `get`, `set` and `delete` works.
+
+`executeQuantum`, `rotateQuantumAccount` and `resendPending` each hold one exclusive lock per
+chain and account (`navigator.locks`, named by `quantumLockName(chainId, account)`) from reading
+`nextLeaf` through signing and storing to sending, so the tabs and workers of one site take turns
+and never sign twice for one leaf. Where `navigator.locks` does not exist, such as older Node
+versions, they run without the lock, and only one caller at a time may use an account there. The
+lock and the pending store cover one browser: sign from one browser or device at a time.
+
+The last leaf, 1023, signs only a plain `rotate()` (the account itself, no value, nothing but the
+call), exactly as the account checks it. `rotateQuantumAccount` moves the account to the tree the
+master secret derives for the next rotation, and refuses any other, a zero root or the current
+one. Roots and public seeds are compared and stored in lowercase.
+
+Building a tree takes about 17 to 20 seconds in Node on a current laptop processor; the time is
+all keccak256. `loadQuantumTree` builds it once per tree, in slices that give the page's thread
+back, and keeps its public part in the cache: every chain end, leaf and node (about 2.3 MB), never
+a secret. Later loads read it back and check it in well under a second: the leaves and nodes must
+follow from the stored chain ends up to the stored root, and the secret seed must give the chain
+ends of leaf 0 and of one leaf picked at random. A stored tree that fails is dropped and built
+again. Signing then hashes only the signed leaf's chains, and every signature is checked against
+the root before it is sent: about 20 ms in all.
+
+`indexedDbTreeCache` keeps trees in the browser across visits; `memoryTreeCache` keeps them for
+one session or a script. Trees are kept by their public seed, one per chain and rotation;
+`forgetQuantumTree` drops an old one after a rotation. `buildQuantumTree` and
+`buildQuantumTreeAsync` build without a cache, for a worker for example.
+
+The lower-level pieces are exported too: `quantumDigest` (what execute() signs: chain, account,
+root, leaf, target, value, gas and data), `oqa1Sign`, `oqa1Verify`, `oqa1AuthPath`, `encodePqSig`
+and `decodePqSig`. The test vectors in `test/fixtures/oqa1-vectors.json` (a fixed master secret
+given as its label, the derivation, the root, three leaves with their digests, signatures,
+authentication paths and encoded pqSig) are the reference both the SDK and the account contract
+check; `npm run vectors` writes them again.
+
 ## Errors
 
 ```ts
