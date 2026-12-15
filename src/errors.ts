@@ -18,6 +18,7 @@ import {
   marketFactoryAbi,
   perpMarketAbi,
   poolTwapAdapterAbi,
+  runeLauncherAbi,
 } from "./generated/abis.js";
 import { formatAmount, formatShares, formatUtc } from "./math/format.js";
 import type { MarginToken } from "./types.js";
@@ -28,6 +29,7 @@ const everything = [
   ...poolTwapAdapterAbi,
   ...erc20ErrorsAbi,
   ...faucetTokenAbi,
+  ...runeLauncherAbi,
 ];
 type ErrorItem = Extract<(typeof everything)[number], { type: "error" }>;
 
@@ -181,6 +183,26 @@ const MESSAGES: Partial<Record<OkeanErrorName, (args: Args, m: Token) => string>
   ERC20InsufficientBalance: (_a, m) => `Your ${m.symbol} balance is too low for this.`,
   ERC20InsufficientAllowance: (_a, m) => `Allow the contract to use your ${m.symbol} first.`,
   FaucetCooldown: (a) => `This account can claim from the faucet again at ${formatUtc(big(a, 0))}.`,
+  InvalidName: () =>
+    "A rune name is 1 to 26 letters A to Z, with single • between words, as in OKEAN•PERPS.",
+  InvalidSymbol: () => "A rune symbol is 1 to 6 characters, with no control characters.",
+  NameTaken: (a) => `Rune ${big(a, 0)} already has these letters, however they are spaced.`,
+  InvalidAmountPerMint: () => "Each mint must give some tokens.",
+  InvalidMintPrice: () => "The mint price must be above zero.",
+  InvalidMintCap: () => "The mint cap must be at least one mint.",
+  InvalidMintWindow: () => "Minting must end after it starts, and after now.",
+  PremineTooHigh: () => "The premine is at most 10% of the minted supply.",
+  InvalidWalletCap: () => "The mints per wallet cannot be above the mint cap.",
+  RaiseTooSmall: (a, m) =>
+    `Moving this rune's pool 2% would cost ${formatAmount(big(a, 0), m.decimals)} ${m.symbol}; a market needs ${formatAmount(big(a, 1), m.decimals)} ${m.symbol}. Raise more: a higher mint price or more mints.`,
+  UnknownRune: (a) => `There is no rune ${big(a, 0)}.`,
+  WrongStatus: () => "This rune is not at the stage this needs.",
+  MintNotStarted: (a) => `Minting opens at ${formatUtc(big(a, 0))}.`,
+  MintCapExceeded: (a) => `Only ${big(a, 0)} mints are left.`,
+  WalletCapExceeded: (a) => `This wallet can make ${big(a, 0)} more mints at most.`,
+  NothingToRefund: () => "This wallet holds none of this rune's tokens to refund.",
+  NotEtcher: () => "Only the rune's etcher can claim its creator fees.",
+  NoCreatorFees: () => "There are no creator fees to claim yet.",
 };
 
 /**

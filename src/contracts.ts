@@ -6,6 +6,7 @@ import {
   marketFactoryAbi,
   perpMarketAbi,
   poolTwapAdapterAbi,
+  runeLauncherAbi,
   testTokenLauncherAbi,
   uniswapV3FactoryAbi,
   uniswapV3PoolLaunchAbi,
@@ -19,6 +20,7 @@ export {
   marketFactoryAbi,
   perpMarketAbi,
   poolTwapAdapterAbi,
+  runeLauncherAbi,
   testTokenLauncherAbi,
   uniswapV3FactoryAbi,
   uniswapV3PoolLaunchAbi,
@@ -53,6 +55,8 @@ export interface TestTools {
   marginToken: { symbol: string; address: Address };
   /** Creates a test token with a pool to launch a market on. */
   TestTokenLauncher: Address;
+  /** The rune launcher, once the testnet has one: runes-style launches that open a perp market. */
+  RuneLauncher?: Address;
 }
 
 /** The deployment on `chainId`; throws for a chain Okean Perps does not run on. */
@@ -83,6 +87,16 @@ export function testToolsFor(chainId: number): TestTools {
     throw new Error(`Chain ${chainId} is not an Okean Perps testnet: it has no test tools.`);
   return tools;
 }
+
+/** The rune launcher on testnet `chainId`; throws for a chain without one. */
+export function runeLauncherAddress(chainId: number): Address {
+  const launcher = testToolsFor(chainId).RuneLauncher;
+  if (!launcher) throw new Error(`Chain ${chainId} has no Okean Perps rune launcher yet.`);
+  return launcher;
+}
+
+/** The rune launcher's functions with the margin token's errors, for the mint payment. */
+export const runeAbi = [...runeLauncherAbi, ...erc20ErrorsAbi] as const;
 
 /** The market's functions with the margin token's errors, so a failed transfer inside decodes. */
 export const marketAbi = [...perpMarketAbi, ...erc20ErrorsAbi] as const;

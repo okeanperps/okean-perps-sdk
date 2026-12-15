@@ -11,7 +11,14 @@
  * On a testnet, claimFromFaucet claims the test dollar token that is its margin token.
  */
 import { erc20Abi, type Address, type Hash, type WalletClient } from "viem";
-import { factoryAbi, faucetTokenAbi, marketAbi, testToolsFor } from "./contracts.js";
+import { factoryAbi, faucetTokenAbi, marketAbi, runeAbi, testToolsFor } from "./contracts.js";
+import type { RuneTerms } from "./read/runes.js";
+import {
+  isRuneName,
+  isRuneSymbol,
+  RUNE_MAX_LETTERS,
+  RUNE_SYMBOL_MAX_CHARS,
+} from "./runes/names.js";
 import { send } from "./send.js";
 import { TIER_INDEX, type Tier } from "./types.js";
 
@@ -163,6 +170,122 @@ export function buildFaucetClaim(p: { token: Address }) {
     functionName: "claim",
     args: [],
   } as const;
+}
+
+/** Most of the minted supply a rune's etcher may premine, in basis points (10%). */
+export const RUNE_MAX_PREMINE_BPS = 1000;
+
+/**
+ * Etches a rune on `launcher`: its name (as in OKEAN•PERPS), symbol and terms. The name, symbol
+ * and the terms' own limits are checked here first; the launcher also refuses a name whose letters
+ * are taken, a window that has ended, and a raise too small for a market (RaiseTooSmall).
+ */
+export function buildEtchRune(p: {
+  launcher: Address;
+  name: string;
+  symbol: string;
+  terms: RuneTerms;
+}) {
+  if (!isRuneName(p.name)) {
+    throw new RangeError(
+      `A rune name is 1 to ${RUNE_MAX_LETTERS} letters A to Z, with single • between words.`,
+    );
+  }
+  if (!isRuneSymbol(p.symbol)) {
+    throw new RangeError(`A rune symbol is 1 to ${RUNE_SYMBOL_MAX_CHARS} characters, no controls.`);
+  }
+  const t = p.terms;
+  positive(t.amountPerMint, "The tokens per mint");
+  positive(t.mintPrice, "The mint price");
+  positive(t.mintCap, "The mint cap");
+  if (t.mintEnd <= t.mintStart) throw new RangeError("Minting must end after it starts.");
+  if (!Number.isInteger(t.premineBps) || t.premineBps < 0 || t.premineBps > RUNE_MAX_PREMINE_BPS) {
+    throw new RangeError("The premine is 0 to 1000 basis points (10%).");
+  }
+  if (t.maxMintsPerWallet < 0n || t.maxMintsPerWallet > t.mintCap) {
+    throw new RangeError("The mints per wallet are 0 (no limit) up to the mint cap.");
+  }
+  return {
+    address: p.launcher,
+    abi: runeAbi,
+    functionName: "etch",
+    args: [p.name, p.symbol, t],
+  } as const;
+}
+
+/** What `count` mints of a rune with `terms` cost, in the margin token's units. */
+export function runeMintCost(terms: Pick<RuneTerms, "mintPrice">, count: bigint): bigint {
+  return terms.mintPrice * count;
+}
+
+/**
+ * Buys `count` mints of rune `runeId`. The launcher takes runeMintCost from the sender: approve
+ * the launcher for it first (buildApprove, with the launcher as spender).
+ */
+export function buildMintRune(p: { launcher: Address; runeId: bigint; count: bigint }) {
+  return {
+    address: p.launcher,
+    abi: runeAbi,
+    functionName: "mint",
+    args: [p.runeId, positive(p.count, "The number of mints")],
+  } as const;
+}
+
+/** For a failed rune: burns all the sender's tokens of it and pays their mint price back. */
+export function buildRefundRune(p: { launcher: Address; runeId: bigint }) {
+  return { address: p.launcher, abi: runeAbi, functionName: "refund", args: [p.runeId] } as const;
+}
+
+/** For a minted-out rune: seeds and locks its pool and starts the watch period. Anyone may. */
+export function buildSealRune(p: { launcher: Address; runeId: bigint }) {
+  return { address: p.launcher, abi: runeAbi, functionName: "seal", args: [p.runeId] } as const;
+}
+
+/** For a sealed rune past its watch period: opens its Guarded perp market. Anyone may. */
+export function buildOpenRuneMarket(p: { launcher: Address; runeId: bigint }) {
+  return {
+    address: p.launcher,
+    abi: runeAbi,
+    functionName: "openMarket",
+    args: [p.runeId],
+  } as const;
+}
+
+/** Sends the rune market's creator fees to its etcher. The etcher only. */
+export function buildClaimRuneCreatorFees(p: { launcher: Address; runeId: bigint }) {
+  return {
+    address: p.launcher,
+    abi: runeAbi,
+    functionName: "claimCreatorFees",
+    args: [p.runeId],
+  } as const;
+}
+
+export function etchRune(wallet: WalletClient, p: Parameters<typeof buildEtchRune>[0]) {
+  return send(wallet, buildEtchRune(p));
+}
+
+export function mintRune(wallet: WalletClient, p: Parameters<typeof buildMintRune>[0]) {
+  return send(wallet, buildMintRune(p));
+}
+
+export function refundRune(wallet: WalletClient, p: Parameters<typeof buildRefundRune>[0]) {
+  return send(wallet, buildRefundRune(p));
+}
+
+export function sealRune(wallet: WalletClient, p: Parameters<typeof buildSealRune>[0]) {
+  return send(wallet, buildSealRune(p));
+}
+
+export function openRuneMarket(wallet: WalletClient, p: Parameters<typeof buildOpenRuneMarket>[0]) {
+  return send(wallet, buildOpenRuneMarket(p));
+}
+
+export function claimRuneCreatorFees(
+  wallet: WalletClient,
+  p: Parameters<typeof buildClaimRuneCreatorFees>[0],
+) {
+  return send(wallet, buildClaimRuneCreatorFees(p));
 }
 
 export function approveMarginToken(wallet: WalletClient, p: Parameters<typeof buildApprove>[0]) {

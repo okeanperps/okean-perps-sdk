@@ -1,0 +1,36 @@
+{
+  "about": "Rune name and symbol cases, as the rune launcher's RuneNames rules decide them. The app's tests check the same cases.",
+  "names": [
+    { "name": "OKEAN", "ok": true, "key": "OKEAN" },
+    { "name": "OKEAN•PERPS", "ok": true, "key": "OKEANPERPS" },
+    { "name": "A", "ok": true, "key": "A" },
+    { "name": "A•B•C", "ok": true, "key": "ABC" },
+    { "name": "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "ok": true, "key": "ABCDEFGHIJKLMNOPQRSTUVWXYZ" },
+    { "name": "ABCDEFGHIJKLM•NOPQRSTUVWXYZ", "ok": true, "key": "ABCDEFGHIJKLMNOPQRSTUVWXYZ" },
+    { "name": "ABCDEFGHIJKLMNOPQRSTUVWXYZA", "ok": false, "problem": "length" },
+    { "name": "", "ok": false, "problem": "empty" },
+    { "name": "okean", "ok": false, "problem": "letters" },
+    { "name": "OKEAN PERPS", "ok": false, "problem": "letters" },
+    { "name": "OKEAN1", "ok": false, "problem": "letters" },
+    { "name": "OKEAN.PERPS", "ok": false, "problem": "letters" },
+    { "name": "ÄBC", "ok": false, "problem": "letters" },
+    { "name": "•OKEAN", "ok": false, "problem": "spacers" },
+    { "name": "OKEAN•", "ok": false, "problem": "spacers" },
+    { "name": "OKEAN••PERPS", "ok": false, "problem": "spacers" },
+    { "name": "•", "ok": false, "problem": "spacers" }
+  ],
+  "symbols": [
+    { "symbol": "OKP", "ok": true },
+    { "symbol": "ok", "ok": true },
+    { "symbol": "$", "ok": true },
+    { "symbol": "ABCDEF", "ok": true },
+    { "symbol": "ᚱᚢᚾᛖ", "ok": true },
+    { "symbol": "🐋", "ok": true },
+    { "symbol": "🐋🐋🐋🐋🐋🐋", "ok": true },
+    { "symbol": "ABCDEFG", "ok": false },
+    { "symbol": "", "ok": false },
+    { "symbol": "A\nB", "ok": false },
+    { "symbol": "A\u007fB", "ok": false },
+    { "symbol": "A\u0085", "ok": false }
+  ]
+}

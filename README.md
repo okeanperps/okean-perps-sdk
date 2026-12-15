@@ -276,6 +276,80 @@ A claim inside the cooldown throws an `OkeanContractError` named `FaucetCooldown
 is when the next claim opens. `TestTokenLauncher` creates a test token with a pool to launch a
 market on; its ABI is `testTokenLauncherAbi`. `testToolsFor` throws on a mainnet.
 
+## Runes
+
+On the testnets, the rune launcher runs runes-style launches that end in a perp market. Anyone
+etches a rune with fixed terms; anyone mints it at the mint price, in the margin token, until the
+mint cap or the end of the mint window. A rune that mints out is sealed: its pool opens with the
+raise, locked for good. Once the market factory's watch period is over, its Guarded perp market
+opens, and the market's creator fees go to the etcher. A rune whose window ends short of the cap
+fails, and every holder can refund.
+
+```ts
+import {
+  approveMarginToken,
+  elysiumTestnet,
+  etchRune,
+  isRuneName,
+  mintRune,
+  mintsAllowed,
+  normalizeRuneName,
+  readMintsOf,
+  readRune,
+  runeLauncherAddress,
+  runeMintCost,
+  testToolsFor,
+} from "@okeanperps/sdk";
+
+const launcher = runeLauncherAddress(elysiumTestnet.id); // throws until the testnet has one
+const name = normalizeRuneName("okean.perps"); // "OKEAN•PERPS"
+if (!isRuneName(name)) throw new Error("not a rune name");
+
+const now = BigInt(Math.floor(Date.now() / 1000));
+await etchRune(wallet, {
+  launcher,
+  name,
+  symbol: "OKP",
+  terms: {
+    amountPerMint: 1_000n * 10n ** 18n,
+    mintPrice: 5_000_000n, // 5 tUSDC
+    mintCap: 10_000n,
+    mintStart: now,
+    mintEnd: now + 86_400n,
+    premineBps: 500, // 5%, at most 10%
+    maxMintsPerWallet: 20n, // 0 for no limit
+  },
+});
+
+const rune = await readRune(client, launcher, 1n); // status: minting, mintedOut, sealed, open, failed
+const left = mintsAllowed(rune, await readMintsOf(client, launcher, 1n, address));
+const { marginToken } = testToolsFor(elysiumTestnet.id);
+await approveMarginToken(wallet, {
+  token: marginToken.address,
+  spender: launcher,
+  amount: runeMintCost(rune.terms, 2n),
+});
+await mintRune(wallet, { launcher, runeId: 1n, count: 2n });
+```
+
+| Helper                                          | What it does                                                                |
+| ----------------------------------------------- | --------------------------------------------------------------------------- |
+| `etchRune`                                      | Etches a rune; the name, symbol and terms are checked first                 |
+| `mintRune`                                      | Buys mints; approve the launcher for `runeMintCost` first                   |
+| `refundRune`                                    | For a failed rune: burns the sender's tokens and pays their mint price back |
+| `sealRune`                                      | For a minted-out rune: opens its pool. Anyone may                           |
+| `openRuneMarket`                                | For a sealed rune past its watch period: opens its perp market. Anyone may  |
+| `claimRuneCreatorFees`                          | Sends the rune market's creator fees to the etcher. The etcher only         |
+| `readRune`, `readRuneStatus`                    | A rune, its terms and status; a sealed rune's `opensAt`                     |
+| `readRuneCount`, `readRuneAt`, `listRunes`      | The runes etched; `listRunes` reads newest first, a page at a time          |
+| `findRuneByName`, `readMintsOf`, `mintsAllowed` | A rune by its letters; a wallet's mints and what it can still mint          |
+
+Each helper has a `build…` form (`buildEtchRune`, `buildMintRune` and so on) that returns the call
+without sending it. The name rules are the launcher's own: `isRuneName` takes 1 to 26 letters A to
+Z with single `•` between words, `runeNameKey` gives the letters two names must not share, and
+`isRuneSymbol` takes 1 to 6 characters with no control characters. The launcher's reverts decode
+as `OkeanContractError`s, such as `NameTaken`, `RaiseTooSmall` and `WrongStatus`.
+
 ## Quantum accounts
 
 A quantum account is a smart-contract wallet that trades on Okean Perps. Funds leave it only
@@ -472,7 +546,9 @@ that have one (the testnets for now), `quantumFactoryAddress(chainId)` is the qu
 factory, the `factory` the quantum account functions take. The ABIs are
 exported as `marketFactoryAbi`, `perpMarketAbi`, `poolTwapAdapterAbi` and the Uniswap v3
 interfaces the factory reads; `marketAbi` and `factoryAbi` add the margin token's errors. On the
-testnets, `faucetTokenAbi` is the test dollar token's and `testTokenLauncherAbi` the launcher's.
+testnets, `faucetTokenAbi` is the test dollar token's and `testTokenLauncherAbi` the launcher's;
+`runeLauncherAbi` is the rune launcher's (`runeAbi` adds the margin token's errors), and
+`runeLauncherAddress(chainId)` its address once the testnet's deployment lists it.
 
 The okean-perps repository is the only source of these. `scripts/sync-contracts.mjs` copies them
 into `src/generated/`, and CI fails when the copies differ from that repository's `main`:

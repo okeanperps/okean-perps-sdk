@@ -51,6 +51,8 @@ const ABIS = [
   // another name), and the test-token launcher.
   { name: "faucetTokenAbi", artifact: "TestUSDC" },
   { name: "testTokenLauncherAbi", artifact: "TestTokenLauncher" },
+  // Testnets only: the rune launcher, for runes-style launches that end in a perp market.
+  { name: "runeLauncherAbi", artifact: "RuneLauncher" },
 ];
 
 const HEADER =
@@ -103,6 +105,10 @@ function deployment(sourceDir, chainId) {
         file.contracts?.TestTokenLauncher,
         `${where} contracts.TestTokenLauncher`,
       ),
+      // The rune launcher, once the testnet's file lists one.
+      ...(file.contracts?.RuneLauncher !== undefined && {
+        RuneLauncher: address(file.contracts.RuneLauncher, `${where} contracts.RuneLauncher`),
+      }),
     },
   };
   // The quantum account factory, on the chains whose file lists one.
