@@ -40,7 +40,8 @@ export const deployments = {
         "symbol": "tUSDC",
         "address": "0x30a07e65cebCF7aFCc9aFEB0Bdb20d89682aD7D7"
       },
-      "TestTokenLauncher": "0x265533EcEC98c65a9eCE920F3Eb8297B0a2d321C"
+      "TestTokenLauncher": "0x265533EcEC98c65a9eCE920F3Eb8297B0a2d321C",
+      "RuneLauncher": "0xFd008579515548B1860D6aB1C6806D9E4b7c86E3"
     }
   },
   46630: {
@@ -59,7 +60,8 @@ export const deployments = {
         "symbol": "tUSDG",
         "address": "0x30a07e65cebCF7aFCc9aFEB0Bdb20d89682aD7D7"
       },
-      "TestTokenLauncher": "0x265533EcEC98c65a9eCE920F3Eb8297B0a2d321C"
+      "TestTokenLauncher": "0x265533EcEC98c65a9eCE920F3Eb8297B0a2d321C",
+      "RuneLauncher": "0xc2F290f60192AE71e7c5f8B44B695eBA813bab7a"
     }
   },
 } as const;

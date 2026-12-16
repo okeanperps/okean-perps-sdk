@@ -147,12 +147,12 @@ describe("rune transactions", () => {
     }
   });
 
-  it("has no launcher address on a chain that lists none", () => {
-    // Neither testnet's deployments file lists the rune launcher until it is deployed.
+  it("has the launcher on each testnet, and none elsewhere", () => {
+    expect(runeLauncherAddress(46630)).toBe("0xc2F290f60192AE71e7c5f8B44B695eBA813bab7a");
+    expect(runeLauncherAddress(99801)).toBe("0xFd008579515548B1860D6aB1C6806D9E4b7c86E3");
     expect(() => runeLauncherAddress(1)).toThrow(/not an Okean Perps testnet/);
     expect(() => runeLauncherAddress(4663)).toThrow(/not an Okean Perps testnet/);
-    expect(() => runeLauncherAddress(46630)).toThrow(/no Okean Perps rune launcher yet/);
-    expect(() => runeLauncherAddress(99801)).toThrow(/no Okean Perps rune launcher yet/);
+    expect(() => runeLauncherAddress(99901)).toThrow(/not an Okean Perps testnet/);
   });
 });
 
