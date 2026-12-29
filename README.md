@@ -576,6 +576,17 @@ need Foundry and an okean-perps checkout with its contracts built:
 OKEAN_PERPS_DIR=../okean-perps npm run test:int
 ```
 
+## Releasing
+
+1. Bump `version` in `package.json` on `dev`.
+2. Release `dev` to `main`.
+3. Publish a GitHub release whose tag is `v` and that version (`v0.2.0` for `0.2.0`), on a
+   commit on `main`. The `publish.yml` workflow checks the tag and the commit, runs the
+   contracts sync check, lint, typecheck, tests and build, and stages the version on npm with
+   trusted publishing: no npm token, with provenance.
+4. Approve the staged version on npmjs.com (Staged Packages, with 2FA). Until then it is not
+   installable.
+
 ## License
 
 [MIT](LICENSE)

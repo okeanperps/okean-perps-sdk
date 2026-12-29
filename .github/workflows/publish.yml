@@ -1,0 +1,106 @@
+name: Stage npm release
+
+# Stages a new version of @okeanperps/sdk on npm when a GitHub release is published. Publishing
+# uses npm's trusted publishing (OIDC): no npm token is stored anywhere, and provenance is added
+# by npm. The staged version goes live only once a maintainer approves it on npmjs.com.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    name: Stage the npm release
+    runs-on: ubuntu-latest
+    # npm's trusted publisher for this package names this repository, publish.yml and this
+    # environment.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Release tag matches the package version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "v$version" ]; then
+            echo "The release tag $TAG is not v$version, the version in package.json." >&2
+            exit 1
+          fi
+
+      - name: Tagged commit is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "The tagged commit $GITHUB_SHA is not on main." >&2
+            exit 1
+          fi
+
+      # sync:check compares the ABIs and addresses with okean-perps main, built from source.
+      - name: Check out okean-perps
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: okeanperps/okean-perps
+          ref: main
+          path: okean-perps
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+
+      - name: Build contracts
+        working-directory: okean-perps/contracts
+        run: forge build
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      # Staged publishing needs npm 11.15.0 or later (and Node 22.14.0 or later); Node 22 comes
+      # with npm 10.
+      - name: npm with staged publishing
+        run: |
+          npm install --global npm@^11.15.0
+          npm --version
+
+      - name: Install
+        run: npm ci
+
+      - name: ABIs and deployments match okean-perps
+        env:
+          OKEAN_PERPS_DIR: okean-perps
+        run: npm run sync:check
+
+      # Out of the way of lint, tests and the package.
+      - name: Remove the okean-perps checkout
+        run: rm -rf okean-perps
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      # Trusted publishing: npm exchanges the job's OIDC token, so no token is set here.
+      - name: Stage the publish
+        run: npm stage publish --access public
