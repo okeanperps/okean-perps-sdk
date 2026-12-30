@@ -1,6 +1,6 @@
 {
   "name": "@okeanperps/sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "TypeScript SDK for Okean Perps on Robinhood Chain and Elysium: chain definitions, contract addresses and ABIs, reads, transaction builders and typed contract errors, on viem.",
   "license": "MIT",
   "repository": {
